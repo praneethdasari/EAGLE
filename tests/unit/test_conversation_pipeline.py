@@ -14,7 +14,7 @@ import time
 from typing import Any
 from unittest.mock import MagicMock
 
-from eagle.core.config import EagleConfig
+from eagle.core.config import AIConfig, EagleConfig
 from eagle.core.events import (
     AIResponseGeneratedEvent,
     EventBus,
@@ -37,7 +37,7 @@ def _create_test_window(
     tts_engine: Any | None = None,
 ) -> tuple[MainWindow, AIOrchestrator, ContinuousListener, EventBus]:
     """Helper to instantiate a fully-wired MainWindow for testing."""
-    config = EagleConfig()
+    config = EagleConfig(ai=AIConfig(provider="mock"))
     event_bus = EventBus()
     registry = ToolRegistry()
     ai_provider = provider or MockAIProvider()
@@ -75,6 +75,15 @@ def _create_test_window(
     return window, orchestrator, listener, event_bus
 
 
+def _cleanup_test_window(window: MainWindow, qapp: Any) -> None:
+    """Drain worker queue, close window cleanly, and destroy Qt object on main thread."""
+    window._ui_command_queue.join()
+    qapp.processEvents()
+    window.close()
+    window.deleteLater()
+    qapp.processEvents()
+
+
 def test_typed_message_reaches_ai_orchestrator(qapp: Any) -> None:
     """Verify that typed user messages reach AIOrchestrator and produce GUI responses."""
     window, orchestrator, listener, event_bus = _create_test_window()
@@ -84,8 +93,8 @@ def test_typed_message_reaches_ai_orchestrator(qapp: Any) -> None:
     # User submits conversational query
     window._on_user_input("What is the capital of France?")
 
-    # Allow background processor thread to execute
-    time.sleep(0.15)
+    # Wait deterministically for FIFO worker thread to finish processing
+    window._ui_command_queue.join()
     qapp.processEvents()
 
     # Verify conversation history has the turn
@@ -97,8 +106,7 @@ def test_typed_message_reaches_ai_orchestrator(qapp: Any) -> None:
     final_bubble_count = window.feed_widget._layout.count()
     assert final_bubble_count >= initial_bubble_count + 2
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_open_and_search_not_prematurely_rejected(qapp: Any) -> None:
@@ -107,7 +115,7 @@ def test_open_and_search_not_prematurely_rejected(qapp: Any) -> None:
 
     # 1. Query starting with 'open' but pointing to a website/topic
     window._on_user_input("open youtube in brave")
-    time.sleep(0.15)
+    window._ui_command_queue.join()
     qapp.processEvents()
 
     messages = orchestrator.conversation.get_messages()
@@ -115,14 +123,13 @@ def test_open_and_search_not_prematurely_rejected(qapp: Any) -> None:
 
     # 2. Query starting with 'search'
     window._on_user_input("search for latest developments in quantum physics")
-    time.sleep(0.15)
+    window._ui_command_queue.join()
     qapp.processEvents()
 
     messages2 = orchestrator.conversation.get_messages()
     assert any("search for latest developments" in (m.content or "") for m in messages2)
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_ai_response_appears_in_gui_without_tts(qapp: Any) -> None:
@@ -138,8 +145,7 @@ def test_ai_response_appears_in_gui_without_tts(qapp: Any) -> None:
     new_count = window.feed_widget._layout.count()
     assert new_count == initial_count + 1
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_tts_failure_does_not_suppress_gui_response(qapp: Any) -> None:
@@ -154,15 +160,14 @@ def test_tts_failure_does_not_suppress_gui_response(qapp: Any) -> None:
     initial_count = window.feed_widget._layout.count()
 
     window._on_user_input("Tell me a joke")
-    time.sleep(0.15)
+    window._ui_command_queue.join()
     qapp.processEvents()
 
     # Response bubble MUST be present in GUI despite TTS failure
     final_count = window.feed_widget._layout.count()
     assert final_count >= initial_count + 2
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_background_exception_produces_visible_gui_error(qapp: Any) -> None:
@@ -175,15 +180,14 @@ def test_background_exception_produces_visible_gui_error(qapp: Any) -> None:
     initial_count = window.feed_widget._layout.count()
 
     window._on_user_input("Perform complex analysis")
-    time.sleep(0.15)
+    window._ui_command_queue.join()
     qapp.processEvents()
 
     # An error bubble MUST be displayed in the feed
     final_count = window.feed_widget._layout.count()
     assert final_count >= initial_count + 2
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_text_input_does_not_activate_microphone_followup(qapp: Any) -> None:
@@ -211,9 +215,7 @@ def test_text_input_does_not_activate_microphone_followup(qapp: Any) -> None:
     assert listener.state != AssistantState.AWAITING_FOLLOWUP
 
     listener.stop()
-    window.bridge.detach()
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_conversation_history_consistency_and_no_duplicates(qapp: Any) -> None:
@@ -222,12 +224,12 @@ def test_conversation_history_consistency_and_no_duplicates(qapp: Any) -> None:
 
     # Turn 1
     window._on_user_input("First query")
-    time.sleep(0.15)
+    window._ui_command_queue.join()
     qapp.processEvents()
 
     # Turn 2
     window._on_user_input("Second query")
-    time.sleep(0.15)
+    window._ui_command_queue.join()
     qapp.processEvents()
 
     messages = orchestrator.conversation.get_messages()
@@ -239,8 +241,7 @@ def test_conversation_history_consistency_and_no_duplicates(qapp: Any) -> None:
     # Verify no duplicate bubbles were added in feed (initial greeting is 2 widgets, + 2 user + 2 assistant = 6)
     assert window.feed_widget._layout.count() == 6
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_provider_unavailable_behavior(qapp: Any) -> None:
@@ -252,7 +253,7 @@ def test_provider_unavailable_behavior(qapp: Any) -> None:
 
     # Conversational query while offline produces informative guidance
     window._on_user_input("Who discovered penicillin?")
-    time.sleep(0.15)
+    window._ui_command_queue.join()
     qapp.processEvents()
 
     # Informative message must be displayed
@@ -262,8 +263,7 @@ def test_provider_unavailable_behavior(qapp: Any) -> None:
     route = window.command_router.route("exit")
     assert route.intent == CommandIntent.SYSTEM_CONTROL
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_provider_errors_produce_visible_explanations(qapp: Any) -> None:
@@ -284,8 +284,7 @@ def test_provider_errors_produce_visible_explanations(qapp: Any) -> None:
     qapp.processEvents()
     assert "unavailable" in resp_timeout.lower() or "timeout" in resp_timeout.lower()
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_rapid_gui_submissions_are_serialized_fifo(qapp: Any) -> None:
@@ -322,8 +321,7 @@ def test_rapid_gui_submissions_are_serialized_fifo(qapp: Any) -> None:
     assert max_concurrent == 1
     assert order == ["Message 0", "Message 1", "Message 2", "Message 3"]
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_voice_and_text_origins_propagate_through_unified_router() -> None:
@@ -389,8 +387,7 @@ def test_blank_gui_submission_is_ignored(qapp: Any) -> None:
     assert window.feed_widget._layout.count() == initial_count
     orchestrator.process_query.assert_not_called()
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_error_occurred_event_is_visible_in_gui(qapp: Any) -> None:
@@ -405,8 +402,7 @@ def test_error_occurred_event_is_visible_in_gui(qapp: Any) -> None:
 
     assert window.feed_widget._layout.count() == initial_count + 1
 
-    window.bridge.detach()
-    window.close()
+    _cleanup_test_window(window, qapp)
 
 
 def test_offline_policy_violation_produces_visible_gui_response() -> None:

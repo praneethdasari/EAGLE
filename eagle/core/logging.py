@@ -7,12 +7,25 @@ from pathlib import Path
 
 from eagle.core.paths import get_logs_dir
 
-# Regex patterns matching potential API keys and secrets
+# Regex patterns matching potential API keys, tokens, passwords, and secrets
 SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"sk-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # OpenAI & generic sk-
     (re.compile(r"gsk_[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # Groq keys
     (re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # Anthropic keys
-    (re.compile(r"AIza[0-9A-Za-z-_]{35}", re.IGNORECASE), "[REDACTED]"),  # Google API keys
+    (re.compile(r"AIza[0-9A-Za-z-_]{35}"), "[REDACTED]"),  # Google API keys
+    (
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+        "[REDACTED]",
+    ),  # GitHub tokens
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),  # Slack tokens
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),  # AWS access keys
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
     (
         re.compile(r"(api[_-]?key\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
         r"\1[REDACTED]\3",
@@ -25,9 +38,64 @@ SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"(token\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
         r"\1[REDACTED]\3",
     ),
+    (
+        re.compile(
+            r"\b(password|passwd|pwd|passphrase|client_secret|access_key|private_key|secret)"
+            r"(\s*[:=]\s*['\"]?)([^\s'\",;]{4,})(['\"]?)",
+            re.IGNORECASE,
+        ),
+        r"\1\2[REDACTED]\4",
+    ),
+    (
+        re.compile(
+            r"\b((?:my\s+|the\s+)?(?:password|passwd|passphrase|api[\s_-]?key|access[\s_-]?token|secret)"
+            r"\s+is\s+['\"]?)([^\s'\",;.]{4,})(['\"]?)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\3",
+    ),
 ]
 
 REDACTED_REPLACEMENT = "[REDACTED]"
+
+# Field names whose values must always be masked when logging structured dicts (e.g. tool args)
+SENSITIVE_FIELD_NAMES = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "client_secret",
+        "access_key",
+        "private_key",
+        "authorization",
+    }
+)
+
+
+def sanitize_for_log(value: object) -> object:
+    """Recursively redact secrets and sensitive field values for safe structured logging."""
+    if isinstance(value, str):
+        return RedactingFilter.redact(value)
+    if isinstance(value, dict):
+        sanitized: dict[object, object] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and k.strip().lower() in SENSITIVE_FIELD_NAMES:
+                sanitized[k] = REDACTED_REPLACEMENT
+            else:
+                sanitized[k] = sanitize_for_log(v)
+        return sanitized
+    if isinstance(value, list):
+        return [sanitize_for_log(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(sanitize_for_log(item) for item in value)
+    return value
 
 
 class RedactingFilter(logging.Filter):
@@ -55,9 +123,14 @@ class RedactingFilter(logging.Filter):
 
     @classmethod
     def _sanitize_value(cls, val: object) -> object:
-        if isinstance(val, str):
-            return cls.redact(val)
-        return val
+        return sanitize_for_log(val)
+
+
+class RedactingFormatter(logging.Formatter):
+    """Formatter guaranteeing secrets in messages and formatted tracebacks are always redacted."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return RedactingFilter.redact(super().format(record))
 
 
 def setup_logging(
@@ -90,7 +163,7 @@ def setup_logging(
         root_logger.handlers.clear()
 
     redactor = RedactingFilter()
-    formatter = logging.Formatter(
+    formatter = RedactingFormatter(
         fmt="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )

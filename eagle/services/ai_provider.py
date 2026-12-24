@@ -32,6 +32,12 @@ from eagle.core.exceptions import (
     RateLimitExceededError,
 )
 from eagle.core.logging import RedactingFilter, get_logger
+from eagle.services.memory import (
+    MemoryStore,
+    StoredMessage,
+    format_memories_as_untrusted_context,
+    normalize_tool_message_sequence,
+)
 from eagle.tools.registry import ToolRegistry
 
 logger = get_logger("services.ai")
@@ -1059,6 +1065,22 @@ class ConversationManager:
         with self._lock:
             self.messages = [ChatMessage(role="system", content=self.system_prompt)]
 
+    def set_system_prompt(self, system_prompt: str) -> None:
+        """Update the base system prompt at index 0 without discarding conversation turns."""
+        with self._lock:
+            self.system_prompt = system_prompt
+            if self.messages and self.messages[0].role == "system":
+                self.messages[0] = ChatMessage(role="system", content=self.system_prompt)
+            else:
+                self.messages.insert(0, ChatMessage(role="system", content=self.system_prompt))
+
+    def restore_messages(self, restored_messages: list[ChatMessage]) -> None:
+        """Replace non-system turns with restored history while keeping base system prompt at index 0."""
+        with self._lock:
+            non_system = [m for m in restored_messages if m.role != "system"]
+            self.messages = [ChatMessage(role="system", content=self.system_prompt)] + non_system
+            self._prune_history()
+
     def _prune_history(self) -> None:
         """Keep context within budget, preserving system prompt and avoiding orphaned tool turns."""
         # Each conversational turn has roughly a user message + assistant message.
@@ -1107,7 +1129,7 @@ def get_ai_provider(config: EagleConfig | None = None) -> BaseAIProvider:
 
 
 class AIOrchestrator:
-    """High-level orchestrator connecting AI Provider, Conversation Context, and ToolRegistry."""
+    """High-level orchestrator connecting AI Provider, Conversation Context, Memory, and ToolRegistry."""
 
     def __init__(
         self,
@@ -1115,30 +1137,248 @@ class AIOrchestrator:
         tool_registry: ToolRegistry | None = None,
         event_bus: EventBus | None = None,
         provider: BaseAIProvider | None = None,
+        memory_store: MemoryStore | None = None,
     ) -> None:
         self.config = config or EagleConfig()
         self.tool_registry = tool_registry or ToolRegistry()
         self.event_bus = event_bus
         self.provider = provider or get_ai_provider(self.config)
+        self.memory_store = memory_store
+        self.active_session_id: str | None = None
         self.conversation = ConversationManager(
             system_prompt=self.config.ai.system_prompt,
             max_turns=self.config.ai.max_conversation_turns,
+        )
+        if self._is_history_persistence_enabled():
+            self._restore_active_session()
+
+    def _is_history_persistence_enabled(self) -> bool:
+        return (
+            self.memory_store is not None
+            and self.config.memory.enabled
+            and self.config.memory.persist_conversation_history
         )
 
-    def reconfigure(self, new_config: EagleConfig) -> None:
-        """Update active configuration and re-initialize AI provider safely."""
-        self.config = new_config
-        new_provider = get_ai_provider(new_config)
-        self.provider = new_provider
-        self.conversation = ConversationManager(
-            system_prompt=self.config.ai.system_prompt,
-            max_turns=self.config.ai.max_conversation_turns,
+    def _is_local_provider(self) -> bool:
+        """Determine whether the active provider is strictly local (no remote network egress)."""
+        provider_name = self.config.ai.provider.lower().strip()
+        if provider_name in ("openai", "groq", "gemini", "anthropic", "auto", "openai_compatible"):
+            return False
+        if provider_name in ("ollama", "mock"):
+            return isinstance(self.provider, (OllamaProvider, MockAIProvider))
+        return False
+
+    def _should_inject_memories(self) -> bool:
+        """Check memory, cloud-sharing, and offline policies before injecting personal memories."""
+        if (
+            self.memory_store is None
+            or not self.config.memory.enabled
+            or self.config.memory.max_injected_memories <= 0
+        ):
+            return False
+
+        if self._is_local_provider():
+            return True
+
+        # Remote / cloud provider: obey both offline_mode and share_with_cloud strictly
+        if self.config.ai.offline_mode or not self.config.memory.share_with_cloud:
+            return False
+        return True
+
+    @staticmethod
+    def _chat_tool_calls_to_dicts(tool_calls: list[ToolCall] | None) -> list[dict[str, Any]]:
+        if not tool_calls:
+            return []
+        return [
+            {
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    "name": tc.tool_name,
+                    "arguments": json.dumps(tc.arguments),
+                },
+            }
+            for tc in tool_calls
+        ]
+
+    @staticmethod
+    def _stored_message_to_chat_message(msg: StoredMessage) -> ChatMessage:
+        restored_tcs: list[ToolCall] = []
+        for raw_tc in msg.tool_calls:
+            if not isinstance(raw_tc, dict):
+                continue
+            fn = raw_tc.get("function", {})
+            if not isinstance(fn, dict):
+                continue
+            tc_id = str(raw_tc.get("id", ""))
+            tc_name = str(fn.get("name", ""))
+            raw_args = fn.get("arguments", {})
+            parsed_args: dict[str, Any] = {}
+            if isinstance(raw_args, dict):
+                parsed_args = raw_args
+            elif isinstance(raw_args, str):
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                except json.JSONDecodeError:
+                    parsed_args = {}
+            if tc_id and tc_name:
+                restored_tcs.append(ToolCall(id=tc_id, tool_name=tc_name, arguments=parsed_args))
+
+        return ChatMessage(
+            role=msg.role,
+            content=msg.content,
+            tool_calls=restored_tcs,
+            tool_call_id=msg.tool_call_id,
+            name=msg.name,
         )
+
+    def _restore_active_session(self) -> None:
+        """Restore the latest persisted conversation session safely, preserving tool pairing."""
+        if not self._is_history_persistence_enabled() or self.memory_store is None:
+            return
+        try:
+            latest = self.memory_store.get_latest_session()
+            if latest is None:
+                return
+            self.active_session_id = latest.id
+            max_msgs = self.config.ai.max_conversation_turns * 2
+            stored = self.memory_store.get_session_messages(
+                latest.id,
+                limit=max_msgs,
+                preserve_tool_pairs=True,
+            )
+            normalized = normalize_tool_message_sequence(stored)
+            restored_chat = [self._stored_message_to_chat_message(m) for m in normalized]
+            self.conversation.restore_messages(restored_chat)
+            logger.info(
+                "Restored conversation session '%s' with %d messages.",
+                latest.id,
+                len(restored_chat),
+            )
+        except Exception as exc:
+            logger.warning("Failed to restore persisted conversation session: %s", exc)
+
+    def _ensure_active_session(self, initial_title: str = "New conversation") -> str | None:
+        """Ensure an active DB session exists when history persistence is enabled."""
+        if not self._is_history_persistence_enabled() or self.memory_store is None:
+            return None
+        if self.active_session_id is not None:
+            if self.memory_store.get_session(self.active_session_id) is not None:
+                return self.active_session_id
+        session = self.memory_store.create_session(
+            title=initial_title or "New conversation",
+            provider=self.config.ai.provider,
+            model_name=getattr(self.provider, "model_name", self.config.ai.model_name),
+        )
+        self.active_session_id = session.id
+        return session.id
+
+    def _persist_message(
+        self,
+        role: str,
+        content: str | None = None,
+        tool_calls: list[ToolCall] | None = None,
+        tool_call_id: str | None = None,
+        name: str | None = None,
+        origin: str = "text",
+        title_hint: str | None = None,
+    ) -> None:
+        """Persist a single turn directly into MemoryStore (never duplicated via EventBus)."""
+        if not self._is_history_persistence_enabled() or self.memory_store is None:
+            return
+        safe_origin = origin if origin in ("text", "voice", "system") else "text"
+        try:
+            session_id = self._ensure_active_session(initial_title=title_hint or "New conversation")
+            if session_id is None:
+                return
+            self.memory_store.add_message(
+                session_id=session_id,
+                role=role,
+                content=content,
+                tool_calls=self._chat_tool_calls_to_dicts(tool_calls),
+                tool_call_id=tool_call_id,
+                name=name,
+                origin=safe_origin,
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist conversation message (role=%s): %s", role, exc)
+
+    def _build_request_messages(self) -> list[ChatMessage]:
+        """Build request message list with transient untrusted memory context if permitted.
+
+        Never mutates `self.config.ai.system_prompt` or `self.conversation.messages`.
+        """
+        messages = self.conversation.get_messages()
+        if not self._should_inject_memories() or self.memory_store is None:
+            return messages
+        try:
+            memories = self.memory_store.list_memories(
+                limit=self.config.memory.max_injected_memories
+            )
+            untrusted_block = format_memories_as_untrusted_context(
+                memories,
+                max_items=self.config.memory.max_injected_memories,
+            )
+        except Exception as exc:
+            logger.warning("Failed to load personal memories for request context: %s", exc)
+            return messages
+
+        if not untrusted_block:
+            return messages
+
+        transient_msg = ChatMessage(role="system", content=untrusted_block)
+        if messages and messages[0].role == "system":
+            return [messages[0], transient_msg] + messages[1:]
+        return [transient_msg] + messages
+
+    def start_new_session(self, title: str = "New conversation") -> str | None:
+        """Start a fresh conversation session without deleting previous history or personal memories."""
+        self.conversation.clear()
+        if self._is_history_persistence_enabled() and self.memory_store is not None:
+            session = self.memory_store.create_session(
+                title=title,
+                provider=self.config.ai.provider,
+                model_name=getattr(self.provider, "model_name", self.config.ai.model_name),
+            )
+            self.active_session_id = session.id
+            logger.info("Started new conversation session '%s'.", session.id)
+            return session.id
+        self.active_session_id = None
+        return None
+
+    def reconfigure(self, new_config: EagleConfig) -> None:
+        """Update active configuration and re-initialize provider while preserving active session."""
+        new_provider = get_ai_provider(new_config)
+        self.config = new_config
+        self.provider = new_provider
+        self.conversation.max_turns = self.config.ai.max_conversation_turns
+        self.conversation.set_system_prompt(self.config.ai.system_prompt)
+        with self.conversation._lock:
+            self.conversation._prune_history()
+
+        # If persistence was newly enabled and no turns are loaded in memory yet, restore safely
+        if self._is_history_persistence_enabled() and len(self.conversation.get_messages()) <= 1:
+            if self.active_session_id is not None and self.memory_store is not None:
+                stored = self.memory_store.get_session_messages(
+                    self.active_session_id,
+                    limit=self.config.ai.max_conversation_turns * 2,
+                    preserve_tool_pairs=True,
+                )
+                normalized = normalize_tool_message_sequence(stored)
+                self.conversation.restore_messages(
+                    [self._stored_message_to_chat_message(m) for m in normalized]
+                )
+            else:
+                self._restore_active_session()
+
         logger.info(
-            "AIOrchestrator reconfigured: provider=%s, model=%s, offline_mode=%s",
+            "AIOrchestrator reconfigured: provider=%s, model=%s, offline_mode=%s, share_with_cloud=%s",
             self.config.ai.provider,
             self.config.ai.model_name,
             self.config.ai.offline_mode,
+            self.config.memory.share_with_cloud,
         )
 
     def is_available(self) -> bool:
@@ -1198,6 +1438,7 @@ class AIOrchestrator:
 
         logger.info("AIOrchestrator processing query (origin=%s): '%s'", origin, trimmed)
         self.conversation.add_user_message(trimmed)
+        self._persist_message(role="user", content=trimmed, origin=origin, title_hint=trimmed[:80])
 
         # Retrieve registered tool specs from ToolRegistry
         tool_specs = self.tool_registry.get_tool_specs() if self.tool_registry else []
@@ -1210,7 +1451,7 @@ class AIOrchestrator:
                 iteration += 1
 
                 response = self.provider.generate_response(
-                    messages=self.conversation.get_messages(),
+                    messages=self._build_request_messages(),
                     tools=tool_specs if tool_specs else None,
                 )
 
@@ -1222,6 +1463,7 @@ class AIOrchestrator:
                             "I processed your request, but received an empty response from the AI provider."
                         )
                     self.conversation.add_assistant_message(final_text)
+                    self._persist_message(role="assistant", content=final_text, origin=origin)
 
                     if self.event_bus:
                         self.event_bus.publish(
@@ -1242,6 +1484,12 @@ class AIOrchestrator:
                 self.conversation.add_assistant_message(
                     response.content, tool_calls=response.tool_calls
                 )
+                self._persist_message(
+                    role="assistant",
+                    content=response.content,
+                    tool_calls=response.tool_calls,
+                    origin=origin,
+                )
 
                 for tool_call in response.tool_calls:
                     tc_id = tool_call.id
@@ -1254,6 +1502,13 @@ class AIOrchestrator:
                         error_msg = "Tool Error: Model returned a tool call without a tool name."
                         logger.warning(error_msg)
                         self.conversation.add_tool_result(tc_id, "unknown_tool", error_msg)
+                        self._persist_message(
+                            role="tool",
+                            content=error_msg,
+                            tool_call_id=tc_id,
+                            name="unknown_tool",
+                            origin=origin,
+                        )
                         if self.event_bus:
                             self.event_bus.publish(
                                 ToolExecutionCompletedEvent(
@@ -1266,6 +1521,13 @@ class AIOrchestrator:
                         error_msg = f"Invalid Tool Arguments for '{name}': {parse_err}"
                         logger.warning(error_msg)
                         self.conversation.add_tool_result(tc_id, name, error_msg)
+                        self._persist_message(
+                            role="tool",
+                            content=error_msg,
+                            tool_call_id=tc_id,
+                            name=name,
+                            origin=origin,
+                        )
                         if self.event_bus:
                             self.event_bus.publish(
                                 ToolExecutionCompletedEvent(
@@ -1292,6 +1554,13 @@ class AIOrchestrator:
                         )
                         logger.warning(error_msg)
                         self.conversation.add_tool_result(tc_id, name, error_msg)
+                        self._persist_message(
+                            role="tool",
+                            content=error_msg,
+                            tool_call_id=tc_id,
+                            name=name,
+                            origin=origin,
+                        )
                         if self.event_bus:
                             self.event_bus.publish(
                                 ToolExecutionCompletedEvent(
@@ -1318,10 +1587,24 @@ class AIOrchestrator:
                             )
 
                         self.conversation.add_tool_result(tc_id, name, str(output_str))
+                        self._persist_message(
+                            role="tool",
+                            content=str(output_str),
+                            tool_call_id=tc_id,
+                            name=name,
+                            origin=origin,
+                        )
                     except Exception as exc:
                         logger.error("Tool execution failed for '%s': %s", name, exc)
                         err_str = f"Execution exception: {exc}"
                         self.conversation.add_tool_result(tc_id, name, err_str)
+                        self._persist_message(
+                            role="tool",
+                            content=err_str,
+                            tool_call_id=tc_id,
+                            name=name,
+                            origin=origin,
+                        )
                         if self.event_bus:
                             self.event_bus.publish(
                                 ToolExecutionCompletedEvent(
@@ -1334,6 +1617,7 @@ class AIOrchestrator:
                 "I completed the requested actions, but the conversation limit was reached."
             )
             self.conversation.add_assistant_message(fallback_text)
+            self._persist_message(role="assistant", content=fallback_text, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=fallback_text))
                 self.event_bus.publish(
@@ -1348,6 +1632,7 @@ class AIOrchestrator:
             )
             logger.warning(msg)
             self.conversation.add_assistant_message(msg)
+            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1360,6 +1645,7 @@ class AIOrchestrator:
             )
             logger.warning(msg)
             self.conversation.add_assistant_message(msg)
+            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1372,6 +1658,7 @@ class AIOrchestrator:
             )
             logger.warning(msg)
             self.conversation.add_assistant_message(msg)
+            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1381,6 +1668,7 @@ class AIOrchestrator:
             msg = "EAGLE AI rate limit reached. Please wait a moment before trying again."
             logger.warning(msg)
             self.conversation.add_assistant_message(msg)
+            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1390,6 +1678,7 @@ class AIOrchestrator:
             msg = f"EAGLE received an invalid response from the AI provider: {inv_err.message}"
             logger.error(msg)
             self.conversation.add_assistant_message(msg)
+            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1399,6 +1688,7 @@ class AIOrchestrator:
             msg = f"An unexpected error occurred during AI processing: {exc}"
             logger.error(msg, exc_info=True)
             self.conversation.add_assistant_message(msg)
+            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))

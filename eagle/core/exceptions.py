@@ -140,3 +140,20 @@ class InvalidStateTransitionError(StateMachineError):
 
 class WakeWordUnavailableError(WakeWordError):
     """Raised when the requested wake word detection engine or model is unavailable."""
+
+
+# =====================================================================
+# Memory & History Exceptions
+# =====================================================================
+
+
+class PersonalMemoryError(EagleError):
+    """Base exception for persistent personal memory and conversation history failures."""
+
+
+class SecretStorageError(PersonalMemoryError):
+    """Raised when refusing to persist sensitive secrets (API keys, passwords, tokens)."""
+
+
+class MemoryDatabaseError(PersonalMemoryError):
+    """Raised when SQLite memory storage encounters a database or schema error."""

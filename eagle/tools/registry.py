@@ -7,7 +7,7 @@ from eagle.core.exceptions import (
     ToolExecutionError,
     ToolNotFoundError,
 )
-from eagle.core.logging import get_logger
+from eagle.core.logging import get_logger, sanitize_for_log
 from eagle.tools.base import BaseTool, ToolResult
 
 logger = get_logger("tools.registry")
@@ -89,7 +89,7 @@ class ToolRegistry:
                 requires_confirmation=True,
             )
 
-        logger.info("Executing tool '%s' with arguments: %s", name, arguments)
+        logger.info("Executing tool '%s' with arguments: %s", name, sanitize_for_log(arguments))
         try:
             result = tool.execute(arguments)
             logger.info("Tool '%s' executed successfully: %s", name, result.success)

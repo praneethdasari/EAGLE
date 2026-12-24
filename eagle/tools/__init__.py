@@ -10,6 +10,16 @@ from eagle.tools.files import (
     OpenFolderArgs,
     OpenFolderTool,
 )
+from eagle.tools.memory import (
+    ForgetMemoryArgs,
+    ForgetMemoryTool,
+    RecallMemoriesArgs,
+    RecallMemoriesTool,
+    RememberMemoryArgs,
+    RememberMemoryTool,
+    UpdateMemoryArgs,
+    UpdateMemoryTool,
+)
 from eagle.tools.registry import ToolRegistry
 from eagle.tools.system import (
     BrightnessControlArgs,
@@ -49,4 +59,13 @@ __all__ = [
     "VolumeControlArgs",
     "BrightnessControlTool",
     "BrightnessControlArgs",
+    # Personal memory
+    "RememberMemoryTool",
+    "RememberMemoryArgs",
+    "RecallMemoriesTool",
+    "RecallMemoriesArgs",
+    "UpdateMemoryTool",
+    "UpdateMemoryArgs",
+    "ForgetMemoryTool",
+    "ForgetMemoryArgs",
 ]

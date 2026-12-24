@@ -150,7 +150,7 @@ class MainWindow(QMainWindow):
         self.input_bar = InputBarWidget(self)
         self.input_bar.text_submitted.connect(self._on_user_input)
         self.input_bar.mic_toggled.connect(self._toggle_listening)
-        self.input_bar.clear_requested.connect(self.feed_widget.clear_feed)
+        self.input_bar.clear_requested.connect(self._start_new_session)
         main_layout.addWidget(self.input_bar)
 
     def _create_header_bar(self) -> QFrame:
@@ -175,6 +175,15 @@ class MainWindow(QMainWindow):
 
         layout.addStretch()
 
+        # Subtle active session badge
+        self._session_label = QLabel("")
+        self._session_label.setObjectName("SessionBadge")
+        self._session_label.setStyleSheet(
+            f"font-size: 11px; color: {PALETTE.TEXT_SECONDARY}; padding: 0 6px;"
+        )
+        layout.addWidget(self._session_label)
+        self._update_session_indicator()
+
         # Microphone State Indicator Pill
         self.mic_indicator = MicrophoneIndicatorWidget(header)
         self.mic_indicator.clicked.connect(self._toggle_listening)
@@ -195,10 +204,10 @@ class MainWindow(QMainWindow):
         mic_action.triggered.connect(self._toggle_listening)
         self.addAction(mic_action)
 
-        # Ctrl+L: Clear conversation history
+        # Ctrl+L: Start a new conversation session (preserving saved history & memories)
         clear_action = QAction(self)
         clear_action.setShortcut(QKeySequence("Ctrl+L"))
-        clear_action.triggered.connect(self.feed_widget.clear_feed)
+        clear_action.triggered.connect(self._start_new_session)
         self.addAction(clear_action)
 
         # Ctrl+,: Open Settings
@@ -276,6 +285,7 @@ class MainWindow(QMainWindow):
                 if len(self._pending_ai_dedup) > 20:
                     self._pending_ai_dedup.pop(0)
             self.feed_widget.add_assistant_message(clean)
+        self._update_session_indicator()
 
     def _on_speech_output(self, text: str) -> None:
         clean = text.strip()
@@ -357,14 +367,61 @@ class MainWindow(QMainWindow):
         else:
             self.continuous_listener.start()
 
+    def _update_session_indicator(self) -> None:
+        """Refresh the compact header badge showing the active session state."""
+        if not hasattr(self, "_session_label"):
+            return
+        sid = getattr(self.ai_orchestrator, "active_session_id", None)
+        if sid:
+            self._session_label.setText(f"Session: {str(sid)[:8]}")
+            self._session_label.setToolTip(f"Active conversation session ID: {sid}")
+        else:
+            self._session_label.setText("Session: New")
+            self._session_label.setToolTip("No persisted session created yet for this chat.")
+
+    def _start_new_session(self) -> None:
+        """Start a fresh conversation session while preserving saved history and personal memories."""
+        new_sid: str | None = None
+        has_api = hasattr(self.ai_orchestrator, "start_new_session")
+        if has_api:
+            try:
+                new_sid = self.ai_orchestrator.start_new_session()
+            except Exception as exc:
+                logger.error("Failed to start new conversation session: %s", exc)
+                self.feed_widget.add_assistant_message(
+                    f"⚠️ Could not start a new persisted session: {exc}. "
+                    "Previous history and personal memories were preserved."
+                )
+                return
+        elif hasattr(self.ai_orchestrator, "conversation"):
+            self.ai_orchestrator.conversation.clear()
+
+        with self._dedup_lock:
+            self._pending_ai_dedup.clear()
+        self.feed_widget.clear_feed()
+        self._update_session_indicator()
+
+        if new_sid:
+            self.feed_widget.add_assistant_message(
+                f"Started a new conversation session ({new_sid[:8]}). "
+                "Previous history and personal memories are preserved."
+            )
+        else:
+            self.feed_widget.add_assistant_message(
+                "Started a new conversation session. Personal memories are preserved."
+            )
+
     def _open_settings_dialog(self) -> None:
         dialog = SettingsDialog(
             config=self.config,
             config_path=self.config_path,
+            memory_store=getattr(self.ai_orchestrator, "memory_store", None),
+            ai_orchestrator=self.ai_orchestrator,
             parent=self,
         )
         dialog.settings_saved.connect(self._on_settings_saved)
         dialog.exec()
+        self._update_session_indicator()
 
     def _refresh_ai_status_async(self) -> None:
         """Update AI provider status without blocking the GUI thread on live network checks."""
@@ -435,6 +492,7 @@ class MainWindow(QMainWindow):
                 logger.error("Failed to reconfigure AIOrchestrator: %s", exc)
         self._refresh_ai_status_async()
         self.status_panel.refresh_telemetry()
+        self._update_session_indicator()
         self.feed_widget.add_assistant_message("⚙️ Settings updated and saved successfully.")
 
     def closeEvent(self, event: QCloseEvent) -> None:

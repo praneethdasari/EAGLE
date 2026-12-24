@@ -2,9 +2,11 @@
 
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -12,13 +14,17 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSlider,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -32,8 +38,15 @@ from eagle.core.credentials import (
     has_credential,
     store_credential,
 )
+from eagle.core.exceptions import MemoryDatabaseError, SecretStorageError
 from eagle.core.logging import get_logger
 from eagle.core.paths import get_default_config_path
+from eagle.services.memory import (
+    ConversationSession,
+    MemoryStore,
+    PersonalMemory,
+    resolve_memory_db_path,
+)
 from eagle.ui.theme import PALETTE
 
 logger = get_logger("ui.settings")
@@ -49,6 +62,112 @@ class CredentialState(Enum):
     NO_EXISTING_KEY = "no_existing_key"
 
 
+class _MemoryEntryDialog(QDialog):
+    """Modal editor dialog for explicitly adding or updating a personal memory entry."""
+
+    def __init__(
+        self,
+        existing: PersonalMemory | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edit Personal Memory" if existing else "Add Personal Memory")
+        self.resize(440, 260)
+        self.setModal(True)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        note = QLabel(
+            "Memories are stored explicitly for future personalization. "
+            "Do NOT enter passwords, API keys, or tokens — secrets are rejected."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {PALETTE.TEXT_SECONDARY}; font-size: 11px;")
+        layout.addWidget(note)
+
+        self.category_combo = QComboBox()
+        self.category_combo.addItems(["preference", "fact", "instruction", "general"])
+        if existing:
+            idx = self.category_combo.findText(existing.category)
+            if idx >= 0:
+                self.category_combo.setCurrentIndex(idx)
+        form.addRow("Category:", self.category_combo)
+
+        self.key_edit = QLineEdit(existing.memory_key or "" if existing else "")
+        self.key_edit.setPlaceholderText("Optional key (e.g. favorite_editor)")
+        form.addRow("Key:", self.key_edit)
+
+        self.content_edit = QPlainTextEdit(existing.content if existing else "")
+        self.content_edit.setPlaceholderText("Enter the explicit fact or preference to remember...")
+        form.addRow("Content:", self.content_edit)
+
+        layout.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        save_btn = QPushButton("Save Memory")
+        save_btn.setObjectName("PrimaryButton")
+        save_btn.clicked.connect(self.accept)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(save_btn)
+        layout.addLayout(btn_row)
+
+    def values(self) -> tuple[str, str | None, str]:
+        """Return (category, optional_key, content)."""
+        raw_key = self.key_edit.text().strip()
+        return (
+            self.category_combo.currentText(),
+            raw_key or None,
+            self.content_edit.toPlainText().strip(),
+        )
+
+
+class _ConversationViewerDialog(QDialog):
+    """Read-only viewer for inspecting an earlier persisted conversation session."""
+
+    def __init__(
+        self,
+        session: ConversationSession,
+        messages_text: str,
+        is_active: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        badge = " (Active Session — Read-Only View)" if is_active else " (Read-Only View)"
+        self.setWindowTitle(f"Conversation: {session.title}{badge}")
+        self.resize(580, 440)
+        self.setModal(True)
+
+        layout = QVBoxLayout(self)
+        meta = QLabel(
+            f"Session ID: {session.id}\n"
+            f"Provider/Model: {session.provider or '—'} / {session.model_name or '—'}\n"
+            f"Created: {session.created_at}   |   Updated: {session.updated_at}"
+        )
+        meta.setStyleSheet(f"color: {PALETTE.TEXT_SECONDARY}; font-size: 11px;")
+        meta.setWordWrap(True)
+        layout.addWidget(meta)
+
+        viewer = QPlainTextEdit()
+        viewer.setReadOnly(True)
+        viewer.setPlainText(messages_text)
+        layout.addWidget(viewer, stretch=1)
+
+        notice = QLabel("Read-only inspection: viewing this conversation does not change your active session.")
+        notice.setStyleSheet(f"color: {PALETTE.TEXT_SECONDARY}; font-size: 11px;")
+        layout.addWidget(notice)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+
 class SettingsDialog(QDialog):
     """Modal configuration dialog allowing user customization across all EAGLE subsystems."""
 
@@ -58,11 +177,15 @@ class SettingsDialog(QDialog):
         self,
         config: EagleConfig,
         config_path: Path | str | None = None,
+        memory_store: MemoryStore | None = None,
+        ai_orchestrator: Any | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.config = config
         self.config_path = config_path
+        self.memory_store = memory_store
+        self.ai_orchestrator = ai_orchestrator
 
         # Credential management tracking (per-provider state machine)
         self._cred_states: dict[str, CredentialState] = {}
@@ -79,7 +202,7 @@ class SettingsDialog(QDialog):
                 self._cred_states[p] = CredentialState.NO_EXISTING_KEY
 
         self.setWindowTitle("EAGLE — Settings & Preferences")
-        self.resize(680, 560)
+        self.resize(720, 590)
         self.setModal(True)
 
         layout = QVBoxLayout(self)
@@ -92,6 +215,7 @@ class SettingsDialog(QDialog):
 
         self._init_voice_tab()
         self._init_ai_tab()
+        self._init_memory_tab()
         self._init_security_tab()
         self._init_ui_tab()
 
@@ -524,6 +648,453 @@ class SettingsDialog(QDialog):
             self._conn_status_label.setText(f"❌ Error: {exc}")
             self._conn_status_label.setStyleSheet("font-size: 11px; color: #E06C75;")
 
+    def _init_memory_tab(self) -> None:
+        tab = QWidget()
+        outer_layout = QVBoxLayout(tab)
+        outer_layout.setContentsMargins(12, 12, 12, 12)
+        outer_layout.setSpacing(10)
+
+        self._memory_subtabs = QTabWidget()
+        outer_layout.addWidget(self._memory_subtabs)
+
+        # ── Sub-tab 1: Privacy Settings ──
+        privacy_tab = QWidget()
+        p_layout = QVBoxLayout(privacy_tab)
+        p_layout.setContentsMargins(12, 12, 12, 12)
+        p_layout.setSpacing(12)
+
+        mem_group = QGroupBox("Persistent Memory & History Privacy")
+        mem_form = QFormLayout(mem_group)
+        mem_form.setSpacing(10)
+
+        self._mem_enabled = QCheckBox("Enable personal memory and conversation persistence")
+        self._mem_enabled.setChecked(self.config.memory.enabled)
+        mem_form.addRow(self._mem_enabled)
+
+        self._mem_persist_history = QCheckBox("Persist conversation history across restarts")
+        self._mem_persist_history.setChecked(self.config.memory.persist_conversation_history)
+        mem_form.addRow(self._mem_persist_history)
+
+        self._mem_share_cloud = QCheckBox(
+            "Share approved personal memories with cloud AI providers"
+        )
+        self._mem_share_cloud.setChecked(self.config.memory.share_with_cloud)
+        mem_form.addRow(self._mem_share_cloud)
+
+        cloud_note = QLabel(
+            "Controls whether explicitly saved personal memories are included as untrusted "
+            "reference data in prompts sent to remote AI providers (e.g. Groq, OpenAI). "
+            "When unchecked, memories stay strictly local and are never sent to cloud APIs."
+        )
+        cloud_note.setWordWrap(True)
+        cloud_note.setStyleSheet(f"color: {PALETTE.TEXT_SECONDARY}; font-size: 11px;")
+        mem_form.addRow(cloud_note)
+
+        self._mem_max_injected = QSpinBox()
+        self._mem_max_injected.setRange(0, 50)
+        self._mem_max_injected.setValue(self.config.memory.max_injected_memories)
+        mem_form.addRow("Max Injected Memories:", self._mem_max_injected)
+
+        resolved_db = (
+            self.memory_store.db_path
+            if self.memory_store is not None
+            else resolve_memory_db_path(self.config.memory, config_path=self.config_path)
+        )
+        self._mem_db_path = QLineEdit(str(resolved_db))
+        self._mem_db_path.setReadOnly(True)
+        self._mem_db_path.setToolTip("Local SQLite database location (read-only).")
+        mem_form.addRow("Database Path:", self._mem_db_path)
+
+        p_layout.addWidget(mem_group)
+        p_layout.addStretch()
+        self._memory_subtabs.addTab(privacy_tab, "Privacy Settings")
+
+        # ── Sub-tab 2: Personal Memories ──
+        memories_tab = QWidget()
+        m_layout = QVBoxLayout(memories_tab)
+        m_layout.setContentsMargins(12, 12, 12, 12)
+        m_layout.setSpacing(8)
+
+        m_note = QLabel(
+            "Only explicitly saved information appears here — EAGLE never saves personal facts "
+            "automatically from chat. Passwords, API keys, and tokens are rejected."
+        )
+        m_note.setWordWrap(True)
+        m_note.setStyleSheet(f"color: {PALETTE.TEXT_SECONDARY}; font-size: 11px;")
+        m_layout.addWidget(m_note)
+
+        self._memories_table = QTableWidget(0, 5)
+        self._memories_table.setHorizontalHeaderLabels(
+            ["ID", "Category", "Key", "Content", "Last Updated"]
+        )
+        self._memories_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._memories_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._memories_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        mem_header = self._memories_table.horizontalHeader()
+        mem_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        mem_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        mem_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        mem_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        mem_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        m_layout.addWidget(self._memories_table, stretch=1)
+
+        m_btns = QHBoxLayout()
+        self._add_mem_btn = QPushButton("Add Memory")
+        self._add_mem_btn.clicked.connect(self._on_add_memory)
+        self._edit_mem_btn = QPushButton("Edit Selected")
+        self._edit_mem_btn.clicked.connect(self._on_edit_memory)
+        self._del_mem_btn = QPushButton("Delete Selected")
+        self._del_mem_btn.clicked.connect(self._on_delete_memory)
+        self._del_all_mem_btn = QPushButton("Delete All Memories")
+        self._del_all_mem_btn.setStyleSheet("color: #EF4444;")
+        self._del_all_mem_btn.clicked.connect(self._on_delete_all_memories)
+        m_btns.addWidget(self._add_mem_btn)
+        m_btns.addWidget(self._edit_mem_btn)
+        m_btns.addWidget(self._del_mem_btn)
+        m_btns.addStretch()
+        m_btns.addWidget(self._del_all_mem_btn)
+        m_layout.addLayout(m_btns)
+
+        self._memory_subtabs.addTab(memories_tab, "Personal Memories")
+
+        # ── Sub-tab 3: Conversation History ──
+        history_tab = QWidget()
+        h_layout = QVBoxLayout(history_tab)
+        h_layout.setContentsMargins(12, 12, 12, 12)
+        h_layout.setSpacing(8)
+
+        h_note = QLabel(
+            "Inspect saved conversations in read-only mode. Viewing an earlier session does not "
+            "change your active session. Clearing history never deletes personal memories."
+        )
+        h_note.setWordWrap(True)
+        h_note.setStyleSheet(f"color: {PALETTE.TEXT_SECONDARY}; font-size: 11px;")
+        h_layout.addWidget(h_note)
+
+        self._history_table = QTableWidget(0, 5)
+        self._history_table.setHorizontalHeaderLabels(
+            ["Session ID", "Title", "Provider / Model", "Created", "Updated"]
+        )
+        self._history_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._history_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._history_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        hist_header = self._history_table.horizontalHeader()
+        hist_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hist_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hist_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hist_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hist_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        h_layout.addWidget(self._history_table, stretch=1)
+
+        h_btns = QHBoxLayout()
+        self._view_hist_btn = QPushButton("View Conversation")
+        self._view_hist_btn.clicked.connect(self._on_view_session)
+        self._refresh_hist_btn = QPushButton("Refresh")
+        self._refresh_hist_btn.clicked.connect(self._refresh_history_table)
+        self._clear_hist_btn = QPushButton("Clear Conversation History")
+        self._clear_hist_btn.setStyleSheet("color: #EF4444;")
+        self._clear_hist_btn.clicked.connect(self._on_clear_conversation_history)
+        h_btns.addWidget(self._view_hist_btn)
+        h_btns.addWidget(self._refresh_hist_btn)
+        h_btns.addStretch()
+        h_btns.addWidget(self._clear_hist_btn)
+        h_layout.addLayout(h_btns)
+
+        self._memory_subtabs.addTab(history_tab, "Conversation History")
+
+        store_available = self.memory_store is not None
+        for btn in (
+            self._add_mem_btn,
+            self._edit_mem_btn,
+            self._del_mem_btn,
+            self._del_all_mem_btn,
+            self._view_hist_btn,
+            self._refresh_hist_btn,
+            self._clear_hist_btn,
+        ):
+            btn.setEnabled(store_available)
+
+        if store_available:
+            self._refresh_memories_table()
+            self._refresh_history_table()
+
+        self._tabs.addTab(tab, "🧠 Memory & Privacy")
+
+    def _refresh_memories_table(self) -> None:
+        self._memories_table.setRowCount(0)
+        if self.memory_store is None:
+            return
+        try:
+            memories = self.memory_store.list_memories()
+        except Exception as exc:
+            logger.error("Failed to list personal memories: %s", exc)
+            QMessageBox.warning(
+                self,
+                "Database Error",
+                f"Could not load personal memories: {exc}",
+            )
+            return
+
+        self._memories_table.setRowCount(len(memories))
+        for row_idx, mem in enumerate(memories):
+            id_item = QTableWidgetItem(str(mem.id))
+            id_item.setData(Qt.ItemDataRole.UserRole, mem.id)
+            self._memories_table.setItem(row_idx, 0, id_item)
+            self._memories_table.setItem(row_idx, 1, QTableWidgetItem(mem.category))
+            self._memories_table.setItem(row_idx, 2, QTableWidgetItem(mem.memory_key or "—"))
+            self._memories_table.setItem(row_idx, 3, QTableWidgetItem(mem.content))
+            self._memories_table.setItem(row_idx, 4, QTableWidgetItem(mem.updated_at[:19].replace("T", " ")))
+
+    def _selected_memory_id(self) -> int | None:
+        row = self._memories_table.currentRow()
+        if row < 0:
+            return None
+        item = self._memories_table.item(row, 0)
+        if item is None:
+            return None
+        val = item.data(Qt.ItemDataRole.UserRole)
+        return int(val) if val is not None else None
+
+    def _on_add_memory(self) -> None:
+        if self.memory_store is None:
+            return
+        editor = _MemoryEntryDialog(parent=self)
+        if editor.exec() != QDialog.DialogCode.Accepted:
+            return
+        category, mem_key, content = editor.values()
+        try:
+            self.memory_store.add_memory(
+                content=content,
+                category=category,
+                memory_key=mem_key,
+                source="user_ui",
+            )
+        except SecretStorageError as sec_err:
+            QMessageBox.warning(self, "Secret Rejected", sec_err.message)
+            return
+        except (ValueError, MemoryDatabaseError) as err:
+            QMessageBox.warning(self, "Could Not Save Memory", str(err))
+            return
+        self._refresh_memories_table()
+
+    def _on_edit_memory(self) -> None:
+        if self.memory_store is None:
+            return
+        mem_id = self._selected_memory_id()
+        if mem_id is None:
+            return
+        try:
+            existing = self.memory_store.get_memory(mem_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Database Error", f"Could not load memory: {exc}")
+            return
+        if existing is None:
+            self._refresh_memories_table()
+            return
+
+        editor = _MemoryEntryDialog(existing=existing, parent=self)
+        if editor.exec() != QDialog.DialogCode.Accepted:
+            return
+        category, mem_key, content = editor.values()
+        try:
+            self.memory_store.update_memory(
+                memory_id=mem_id,
+                content=content,
+                category=category,
+                memory_key=mem_key,
+            )
+        except SecretStorageError as sec_err:
+            QMessageBox.warning(self, "Secret Rejected", sec_err.message)
+            return
+        except (ValueError, MemoryDatabaseError) as err:
+            QMessageBox.warning(self, "Could Not Update Memory", str(err))
+            return
+        self._refresh_memories_table()
+
+    def _on_delete_memory(self) -> None:
+        if self.memory_store is None:
+            return
+        mem_id = self._selected_memory_id()
+        if mem_id is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Personal Memory",
+            f"Delete personal memory id={mem_id}? Conversation history will not be affected.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.memory_store.delete_memory(mem_id)
+        except Exception as exc:
+            logger.error("Failed to delete personal memory id=%d: %s", mem_id, exc)
+            QMessageBox.warning(self, "Database Error", f"Could not delete memory: {exc}")
+            return
+        self._refresh_memories_table()
+
+    def _on_delete_all_memories(self) -> None:
+        if self.memory_store is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete All Personal Memories",
+            "Are you sure you want to permanently delete ALL saved personal memories?\n\n"
+            "Conversation history will NOT be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            deleted = self.memory_store.delete_all_memories()
+            logger.info("User deleted all personal memories (%d entries).", deleted)
+        except Exception as exc:
+            logger.error("Failed to delete all personal memories: %s", exc)
+            QMessageBox.warning(
+                self, "Database Error", f"Could not delete personal memories: {exc}"
+            )
+            return
+        self._refresh_memories_table()
+
+    def _refresh_history_table(self) -> None:
+        self._history_table.setRowCount(0)
+        if self.memory_store is None:
+            return
+        try:
+            sessions = self.memory_store.list_sessions(limit=200)
+        except Exception as exc:
+            logger.error("Failed to list conversation sessions: %s", exc)
+            QMessageBox.warning(
+                self, "Database Error", f"Could not load conversation history: {exc}"
+            )
+            return
+
+        active_sid = (
+            getattr(self.ai_orchestrator, "active_session_id", None)
+            if self.ai_orchestrator is not None
+            else None
+        )
+        self._history_table.setRowCount(len(sessions))
+        for row_idx, sess in enumerate(sessions):
+            is_active = active_sid is not None and sess.id == active_sid
+            sid_label = f"{sess.id[:8]} (Active)" if is_active else sess.id[:8]
+            sid_item = QTableWidgetItem(sid_label)
+            sid_item.setData(Qt.ItemDataRole.UserRole, sess.id)
+            self._history_table.setItem(row_idx, 0, sid_item)
+            self._history_table.setItem(row_idx, 1, QTableWidgetItem(sess.title))
+            pm = f"{sess.provider or '—'} / {sess.model_name or '—'}"
+            self._history_table.setItem(row_idx, 2, QTableWidgetItem(pm))
+            self._history_table.setItem(
+                row_idx, 3, QTableWidgetItem(sess.created_at[:19].replace("T", " "))
+            )
+            self._history_table.setItem(
+                row_idx, 4, QTableWidgetItem(sess.updated_at[:19].replace("T", " "))
+            )
+
+    def _selected_session_id(self) -> str | None:
+        row = self._history_table.currentRow()
+        if row < 0:
+            return None
+        item = self._history_table.item(row, 0)
+        if item is None:
+            return None
+        val = item.data(Qt.ItemDataRole.UserRole)
+        return str(val) if val is not None else None
+
+    def _on_view_session(self) -> None:
+        if self.memory_store is None:
+            return
+        sid = self._selected_session_id()
+        if not sid:
+            return
+        try:
+            sess = self.memory_store.get_session(sid)
+            if sess is None:
+                self._refresh_history_table()
+                return
+            messages = self.memory_store.get_session_messages(sid, preserve_tool_pairs=False)
+        except Exception as exc:
+            logger.error("Failed to view conversation session '%s': %s", sid, exc)
+            QMessageBox.warning(
+                self, "Database Error", f"Could not load conversation messages: {exc}"
+            )
+            return
+
+        lines: list[str] = []
+        for msg in messages:
+            role_label = msg.role.upper()
+            ts = msg.created_at[:19].replace("T", " ")
+            header = f"[{ts}] {role_label} ({msg.origin})"
+            if msg.tool_calls:
+                names = ", ".join(
+                    str(tc.get("function", {}).get("name", "tool"))
+                    for tc in msg.tool_calls
+                    if isinstance(tc, dict)
+                )
+                header += f" [tool_calls: {names}]"
+            if msg.name:
+                header += f" [{msg.name}]"
+            lines.append(header)
+            if msg.content:
+                lines.append(msg.content)
+            lines.append("")
+
+        transcript = "\n".join(lines).strip() or "(No messages in this session.)"
+        active_sid = (
+            getattr(self.ai_orchestrator, "active_session_id", None)
+            if self.ai_orchestrator is not None
+            else None
+        )
+        viewer = _ConversationViewerDialog(
+            session=sess,
+            messages_text=transcript,
+            is_active=(active_sid is not None and sess.id == active_sid),
+            parent=self,
+        )
+        viewer.exec()
+
+    def _on_clear_conversation_history(self) -> None:
+        if self.memory_store is None:
+            return
+        active_sid = (
+            getattr(self.ai_orchestrator, "active_session_id", None)
+            if self.ai_orchestrator is not None
+            else None
+        )
+        extra_warning = (
+            "\n\nThis includes the currently active session — its active context will be reset."
+            if active_sid
+            else ""
+        )
+        reply = QMessageBox.question(
+            self,
+            "Clear Conversation History",
+            "Are you sure you want to permanently delete ALL saved conversation sessions and messages?"
+            f"{extra_warning}\n\nPersonal memories will NOT be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            cleared = self.memory_store.clear_conversation_history()
+            logger.info("User cleared conversation history (%d sessions).", cleared)
+        except Exception as exc:
+            logger.error("Failed to clear conversation history: %s", exc)
+            QMessageBox.warning(
+                self, "Database Error", f"Could not clear conversation history: {exc}"
+            )
+            return
+
+        if self.ai_orchestrator is not None and active_sid is not None:
+            self.ai_orchestrator.active_session_id = None
+            if hasattr(self.ai_orchestrator, "conversation"):
+                self.ai_orchestrator.conversation.clear()
+
+        self._refresh_history_table()
+
     def _init_security_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -713,6 +1284,12 @@ class SettingsDialog(QDialog):
         dirs: list[str] = [self._dirs_list.item(i).text() for i in range(self._dirs_list.count())]
         self.config.security.allowed_directories = dirs
         self.config.security.confirm_sensitive_actions = self._confirm_actions.isChecked()
+
+        # Update Memory & Privacy settings (preserving unrelated settings)
+        self.config.memory.enabled = self._mem_enabled.isChecked()
+        self.config.memory.persist_conversation_history = self._mem_persist_history.isChecked()
+        self.config.memory.share_with_cloud = self._mem_share_cloud.isChecked()
+        self.config.memory.max_injected_memories = self._mem_max_injected.value()
 
         # Update UI settings
         self.config.ui.show_visualizer = self._ui_visualizer.isChecked()

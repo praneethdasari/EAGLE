@@ -305,12 +305,12 @@ def test_offline_policy_violation_prohibits_cloud_calls() -> None:
 def test_ai_orchestrator_get_provider_status() -> None:
     """Verify AIOrchestrator returns structured diagnostic status for Ollama and mock providers."""
     cfg = EagleConfig(ai=AIConfig(provider="ollama", offline_mode=True))
-    orchestrator = AIOrchestrator(config=cfg)
 
     with (
-        patch.object(orchestrator.provider, "is_server_running", return_value=True),
-        patch.object(orchestrator.provider, "get_available_models", return_value=["qwen2.5:3b"]),
+        patch.object(OllamaProvider, "is_server_running", return_value=True),
+        patch.object(OllamaProvider, "get_available_models", return_value=["qwen2.5:3b"]),
     ):
+        orchestrator = AIOrchestrator(config=cfg)
         status = orchestrator.get_provider_status()
         assert status["provider"] == "ollama"
         assert status["model"] == "qwen2.5:3b"

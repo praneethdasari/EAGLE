@@ -219,6 +219,45 @@ class UIConfig(BaseModel):
     start_minimized: bool = Field(default=False, description="Start minimized to system tray")
 
 
+class MemoryConfig(BaseModel):
+    """Persistent personal memory and conversation history configuration."""
+
+    enabled: bool = Field(
+        default=True,
+        description="Enable persistent local SQLite storage for memory and conversation history",
+    )
+    persist_conversation_history: bool = Field(
+        default=True,
+        description="Persist chat sessions and messages across application restarts",
+    )
+    share_with_cloud: bool = Field(
+        default=True,
+        description="Allow approved personal memories to be included in cloud AI prompts",
+    )
+    max_injected_memories: int = Field(
+        default=15,
+        ge=0,
+        le=50,
+        description="Maximum number of approved memories injected as untrusted context per request",
+    )
+    db_path: str | None = Field(
+        default=None,
+        description="Optional SQLite database path override (defaults to %APPDATA%/EAGLE/eagle_memory.db)",
+    )
+    max_sessions: int = Field(
+        default=100,
+        ge=5,
+        le=1000,
+        description="Maximum number of saved conversation sessions retained",
+    )
+    max_messages_per_session: int = Field(
+        default=200,
+        ge=20,
+        le=2000,
+        description="Maximum number of persisted messages retained per conversation session",
+    )
+
+
 class EagleConfig(BaseModel):
     """Root configuration object for EAGLE."""
 
@@ -229,6 +268,7 @@ class EagleConfig(BaseModel):
     ai: AIConfig = Field(default_factory=AIConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     ui: UIConfig = Field(default_factory=UIConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
     def __init__(self, **data: Any) -> None:
         if "voice" in data and "audio" not in data:

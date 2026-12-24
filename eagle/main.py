@@ -11,23 +11,34 @@ from eagle.core.events import (
     ToolExecutionCompletedEvent,
     ToolExecutionRequestedEvent,
 )
-from eagle.core.logging import get_logger, setup_logging
+from eagle.core.logging import get_logger, sanitize_for_log, setup_logging
 from eagle.services.ai_provider import AIOrchestrator
 from eagle.services.audio_capture import AudioCaptureManager
 from eagle.services.command_router import CommandIntent, CommandRouter
 from eagle.services.continuous_listener import AssistantState, ContinuousListener
+from eagle.services.memory import MemoryStore
 from eagle.services.stt import create_stt_engine
 from eagle.services.tts import SpeechPlaybackWorker, create_tts_engine
 from eagle.services.wake_word import get_wake_word_engine
 from eagle.tools.apps import LaunchAppTool
 from eagle.tools.files import InspectFileTool, ListFilesTool, OpenFolderTool
+from eagle.tools.memory import (
+    ForgetMemoryTool,
+    RecallMemoriesTool,
+    RememberMemoryTool,
+    UpdateMemoryTool,
+)
 from eagle.tools.registry import ToolRegistry
 from eagle.tools.system import BrightnessControlTool, SystemInfoTool, VolumeControlTool
 from eagle.tools.web import OpenWebsiteTool, WebSearchTool
 
 
-def register_default_tools(registry: ToolRegistry, config: EagleConfig) -> None:
-    """Register all standard desktop automation tools with the ToolRegistry."""
+def register_default_tools(
+    registry: ToolRegistry,
+    config: EagleConfig,
+    memory_store: MemoryStore | None = None,
+) -> None:
+    """Register all standard desktop automation tools (and explicit memory tools when enabled)."""
     registry.register(LaunchAppTool(security_config=config.security))
     registry.register(OpenWebsiteTool(security_config=config.security))
     registry.register(WebSearchTool())
@@ -37,6 +48,11 @@ def register_default_tools(registry: ToolRegistry, config: EagleConfig) -> None:
     registry.register(SystemInfoTool())
     registry.register(VolumeControlTool())
     registry.register(BrightnessControlTool())
+    if memory_store is not None and config.memory.enabled:
+        registry.register(RememberMemoryTool(memory_store=memory_store))
+        registry.register(RecallMemoriesTool(memory_store=memory_store))
+        registry.register(UpdateMemoryTool(memory_store=memory_store))
+        registry.register(ForgetMemoryTool(memory_store=memory_store))
 
 
 BANNER = f"""
@@ -159,12 +175,20 @@ def main(args: list[str] | None = None) -> int:
     print(f"Loaded configuration for {config.app_name}. Log level: {log_level}")
 
     # 3. Initialize EventBus, ToolRegistry, AIOrchestrator, and CommandRouter
-    # 3. Initialize EventBus, ToolRegistry, Services, and AIOrchestrator
+    # 3. Initialize EventBus, MemoryStore, ToolRegistry, Services, and AIOrchestrator
+    memory_store: MemoryStore | None = None
+    if config.memory.enabled:
+        try:
+            memory_store = MemoryStore(config=config.memory, config_path=parsed.config)
+            logger.info("MemoryStore initialized at '%s'.", memory_store.db_path)
+        except Exception as mem_err:
+            logger.error("Failed to initialize MemoryStore; continuing without persistence: %s", mem_err)
+
     event_bus = EventBus()
     tool_registry = ToolRegistry(
         confirm_sensitive_actions=config.security.confirm_sensitive_actions
     )
-    register_default_tools(tool_registry, config)
+    register_default_tools(tool_registry, config, memory_store=memory_store)
 
     audio_capture = AudioCaptureManager(config=config.audio, event_bus=event_bus)
     stt_engine = create_stt_engine(config=config.voice)
@@ -174,7 +198,10 @@ def main(args: list[str] | None = None) -> int:
     wake_word_engine = get_wake_word_engine(config=config, stt_engine=stt_engine)
 
     ai_orchestrator = AIOrchestrator(
-        config=config, tool_registry=tool_registry, event_bus=event_bus
+        config=config,
+        tool_registry=tool_registry,
+        event_bus=event_bus,
+        memory_store=memory_store,
     )
     router = CommandRouter(
         config=config,
@@ -202,7 +229,11 @@ def main(args: list[str] | None = None) -> int:
     def on_tool_request(evt: ToolExecutionRequestedEvent) -> None:
         if evt.notify_only:
             return
-        logger.info("Executing requested tool '%s' with args %s", evt.tool_name, evt.arguments)
+        logger.info(
+            "Executing requested tool '%s' with args %s",
+            evt.tool_name,
+            sanitize_for_log(evt.arguments),
+        )
         try:
             result = tool_registry.execute(evt.tool_name, evt.arguments)
             event_bus.publish(

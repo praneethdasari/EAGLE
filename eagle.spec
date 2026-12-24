@@ -60,6 +60,8 @@ hiddenimports = [
     # Networking & HTTP
     "requests",
     "urllib3",
+    # Local persistent storage
+    "sqlite3",
     # EAGLE packages
     "eagle",
     "eagle.main",
@@ -78,6 +80,7 @@ hiddenimports = [
     "eagle.services.continuous_listener",
     "eagle.services.ai_provider",
     "eagle.services.command_router",
+    "eagle.services.memory",
     "eagle.services.startup",
     "eagle.tools",
     "eagle.tools.base",
@@ -85,6 +88,7 @@ hiddenimports = [
     "eagle.tools.apps",
     "eagle.tools.web",
     "eagle.tools.files",
+    "eagle.tools.memory",
     "eagle.tools.system",
     "eagle.ui",
     "eagle.ui.theme",
