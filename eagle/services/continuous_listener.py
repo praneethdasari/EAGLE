@@ -25,7 +25,7 @@ from eagle.services.audio_capture import (
     calculate_rms_amplitude,
     pcm_to_wav_bytes,
 )
-from eagle.services.command_router import CommandIntent, CommandRouter
+from eagle.services.command_router import CommandRouter
 from eagle.services.stt import BaseSTTEngine
 from eagle.services.tts import BaseTTSEngine
 from eagle.services.wake_word import BaseWakeWordEngine, get_wake_word_engine
@@ -568,25 +568,23 @@ class ContinuousListener:
                 )
             )
 
-            # If CommandRouter is not subscribed to EventBus, dispatch directly
+            # If CommandRouter is not subscribed to EventBus, route via unified pipeline
             if self.command_router and not self.command_router.event_bus:
-                route = self.command_router.route(text)
-                if (
-                    self.ai_orchestrator
-                    and self.ai_orchestrator.is_available()
-                    and (route.intent == CommandIntent.CONVERSATION or not route.is_actionable)
-                ):
-                    self.ai_orchestrator.process_query(text)
-                else:
-                    self.command_router.dispatch(route)
+                self.command_router.handle_message(text, origin="voice")
 
         except Exception as exc:
             logger.error("Error processing voice command: %s", exc, exc_info=True)
             self.transition_to(AssistantState.ERROR, reason=f"processing error: {exc}")
+            user_title = getattr(self.config.voice, "user_title", "boss")
+            self.event_bus.publish(
+                SpeechOutputRequestedEvent(
+                    text=f"Sorry {user_title}, I ran into a processing error."
+                )
+            )
 
         # Check if we should return to listening (if no speech was requested)
         with self._state_lock:
-            if self._state == AssistantState.PROCESSING_COMMAND:
+            if self._state in (AssistantState.PROCESSING_COMMAND, AssistantState.ERROR):
                 self._resume_appropriate_state()
 
     def _resume_appropriate_state(self) -> None:
@@ -615,6 +613,10 @@ class ContinuousListener:
         """Subscribe to speech and system events for lifecycle coordination."""
 
         def on_speech_requested(event: SpeechOutputRequestedEvent) -> None:
+            # Typed text mode interactions must not activate the continuous listener speaking/listening loop
+            if getattr(event, "origin", "voice") == "text":
+                return
+
             with self._state_lock:
                 if self._is_active and self._state != AssistantState.SPEAKING:
                     # Do not transition out of AWAITING_FOLLOWUP for the follow-up prompt itself
@@ -625,6 +627,10 @@ class ContinuousListener:
 
         def on_speech_finished(event: SpeechOutputFinishedEvent) -> None:
             with self._state_lock:
+                # If listener is not actively in SPEAKING state, do not trigger follow-up window
+                if self._state != AssistantState.SPEAKING:
+                    return
+
                 if self._is_awaiting_activation_speech:
                     self._is_awaiting_activation_speech = False
                     self._command_audio.clear()

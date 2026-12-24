@@ -489,3 +489,61 @@ uff check eagle tests scripts (All clean)
   - `ruff check --no-cache eagle tests` (All clean, 0 errors)
   - `mypy eagle` (Success: no issues found in 33 source files)
 - **Status**: Completed
+
+---
+
+## Task 012: Faster-Whisper Silero VAD Packaging & Graceful Fallback
+- **Date**: 2026-11-12
+- **Architect/Engineer**: Google Antigravity (Lead Architect & Senior Developer)
+- **Objective**: Repair Faster-Whisper Silero VAD asset missing error in packaged distribution:
+  1. Updated `eagle.spec` to bundle faster-whisper package data using `collect_data_files('faster_whisper')`. Verified that `silero_vad_v6.onnx` is physically bundled into `dist\EAGLE\_internal\faster_whisper\assets\silero_vad_v6.onnx` (1,245,151 bytes).
+  2. Preserved `vad_filter=True` as default transcription behavior.
+  3. Implemented graceful fallback in `FasterWhisperSTT.transcribe()` that catches specific Silero VAD asset loading exceptions (`NoSuchFile`, `[ONNXRuntimeError] ... NO_SUCHFILE`), logs a clear warning, and immediately re-executes transcription with `vad_filter=False` using freshly prepared audio input. Unrelated errors are not retried and raise `TranscriptionError`.
+  4. Added 3 unit tests in `tests/unit/test_stt.py` verifying error identification, fallback execution, and non-fallback on unrelated errors.
+  5. Successfully rebuilt packaged Windows executable (`dist\EAGLE\EAGLE.exe`, SHA-256: `4d5c79c31ba6937008331423f7ee4cf535004aa2bee5d0faa85e763a09d91f48`).
+- **Files Created/Modified**:
+  - `eagle.spec` (added `collect_data_files('faster_whisper')` in `datas`)
+  - `eagle/services/stt.py` (implemented `_is_silero_vad_error()` and graceful fallback in `transcribe()`)
+  - `tests/unit/test_stt.py` (added unit tests for Silero VAD error detection and fallback)
+  - `scripts/build_windows.py` (refined mypy command to target `eagle`)
+  - `dist/SHA256SUMS.txt` (updated executable hash)
+  - `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT_STATE.md`, `docs/FEATURE_STATUS.md`, `docs/TASK_LOG.md`
+- **Tests Executed**:
+  - `pytest` (185/185 passing in 21.46s)
+  - `ruff check --no-cache eagle tests` (All clean, 0 errors)
+  - `mypy eagle` (Success: no issues found in 33 source files)
+  - Rebuilt executable verified: `dist/EAGLE/EAGLE.exe` (SHA256: `4d5c79c31ba6937008331423f7ee4cf535004aa2bee5d0faa85e763a09d91f48`)
+- **Status**: Completed
+
+---
+
+## Task 013: Online-First Provider-Independent Architecture Transition
+- **Date**: 2026-11-17
+- **Architect/Engineer**: Google Antigravity (Lead Architect & Senior Developer)
+- **Objective**: Transition EAGLE's primary runtime and development priority from offline-first to online-first:
+  1. **Provider Abstraction**: Established provider-independent AI architecture using `BaseAIProvider` and `OpenAICompatibleProvider`, supporting OpenAI (`gpt-4o-mini`) as primary reference cloud provider, along with Groq (`llama-3.3-70b-versatile`) and local Ollama (`qwen2.5:3b`).
+  2. **Active Provider Health Check**: Implemented `check_health()` on `BaseAIProvider`, `OpenAICompatibleProvider`, and `MockAIProvider` to validate connectivity and credentials against `/v1/models` without consuming generation tokens.
+  3. **In-Memory Dynamic Reconfiguration**: Implemented `AIOrchestrator.reconfigure(new_config)` allowing instantaneous switching between providers and model names from GUI Settings without restarting the application.
+  4. **Settings Dialog Enhancements**: Added provider selector, dynamic default model mapper, password-masked API key field with show/hide toggle, and a live "Test Connection" button with color-coded diagnostic feedback.
+  5. **Status Panel Enhancements**: Updated sidebar to display active provider, model, and online state (`AI: OPENAI (gpt-4o-mini) • Online`, `AI: OPENAI (No API Key)`, `AI: OPENAI (Unavailable)`).
+  6. **Zero Silent Fallback**: Prohibited silent substitution of mock AI in production; clear, user-friendly spoken and visual error responses are provided when credentials or connectivity are absent.
+  7. **Voice and Desktop Automation Preservation**: Preserved Faster-Whisper local STT with Silero VAD, Windows SAPI5 TTS, continuous listening with 5-second follow-up window, and local desktop automation (volume, brightness, application launching, folder opening) without internet access.
+  8. **PyInstaller Packaging**: Rebuilt standalone Windows executable `dist/EAGLE/EAGLE.exe` (SHA-256: `2cfd78a89895321f63e81b4624a8cf241b6acc62951dfc88251a77bbb398c3fd`) and verified bundling of Silero VAD ONNX asset.
+- **Files Created/Modified**:
+  - `eagle/core/config.py` (changed default provider to `"openai"`, model to `"gpt-4o-mini"`, added `masked_api_key`)
+  - `eagle/services/ai_provider.py` (added `check_health()`, `reconfigure()`, updated `get_ai_provider()` and `AIOrchestrator`)
+  - `eagle/services/continuous_listener.py` (improved error recovery so listener never remains stuck in `ERROR` state)
+  - `eagle/ui/settings_dialog.py` (added Test Connection button, key show/hide toggle, provider presets)
+  - `eagle/ui/status_panel.py` (enhanced online status display with color coding)
+  - `eagle/ui/main_window.py` (wired live reconfigure on settings saved)
+  - `tests/unit/test_ai_provider.py` (added 3 unit tests for health checks, reconfigure, and masked keys)
+  - `tests/unit/test_config.py` (updated default provider assertion)
+  - `tests/unit/test_ui.py` (added 2 unit tests for settings AI tab features and status panel rendering)
+  - `tests/unit/test_stt.py` & `tests/unit/test_command_router.py` (added missing type annotations for 100% strict mypy pass)
+  - `README.md`, `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT_STATE.md`, `docs/FEATURE_STATUS.md`, `docs/TASK_LOG.md`
+- **Tests Executed**:
+  - `pytest` (190/190 passing in 17.10s)
+  - `ruff check --no-cache eagle tests` (All clean, 0 errors)
+  - `mypy eagle tests` (Success: no issues found in 55 source files)
+  - Standalone PyInstaller build: `dist/EAGLE/EAGLE.exe` (SHA256: `2cfd78a89895321f63e81b4624a8cf241b6acc62951dfc88251a77bbb398c3fd`)
+- **Status**: Completed

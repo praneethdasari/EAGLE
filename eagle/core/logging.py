@@ -8,14 +8,23 @@ from pathlib import Path
 from eagle.core.paths import get_logs_dir
 
 # Regex patterns matching potential API keys and secrets
-SENSITIVE_PATTERNS = [
-    re.compile(r"sk-[a-zA-Z0-9_-]{20,}", re.IGNORECASE),  # OpenAI & generic sk- keys
-    re.compile(r"gsk_[a-zA-Z0-9_-]{20,}", re.IGNORECASE),  # Groq keys
-    re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}", re.IGNORECASE),  # Anthropic keys
-    re.compile(r"AIza[0-9A-Za-z-_]{35}", re.IGNORECASE),  # Google API keys
-    re.compile(r"(api[_-]?key\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
-    re.compile(r"(bearer\s+)([a-zA-Z0-9_\-\.]{20,})", re.IGNORECASE),
-    re.compile(r"(token\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
+SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"sk-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # OpenAI & generic sk-
+    (re.compile(r"gsk_[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # Groq keys
+    (re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # Anthropic keys
+    (re.compile(r"AIza[0-9A-Za-z-_]{35}", re.IGNORECASE), "[REDACTED]"),  # Google API keys
+    (
+        re.compile(r"(api[_-]?key\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
+        r"\1[REDACTED]\3",
+    ),
+    (
+        re.compile(r"(bearer\s+)([a-zA-Z0-9_\-\.]{20,})", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(token\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
+        r"\1[REDACTED]\3",
+    ),
 ]
 
 REDACTED_REPLACEMENT = "[REDACTED]"
@@ -32,14 +41,16 @@ class RedactingFilter(logging.Filter):
                 record.args = {k: self._sanitize_value(v) for k, v in record.args.items()}
             elif isinstance(record.args, tuple):
                 record.args = tuple(self._sanitize_value(v) for v in record.args)
+        if record.exc_text:
+            record.exc_text = self.redact(record.exc_text)
         return True
 
     @classmethod
     def redact(cls, text: str) -> str:
-        """Replace all matched sensitive patterns with REDACTED_REPLACEMENT."""
+        """Replace all matched sensitive secrets with REDACTED_REPLACEMENT while keeping labels."""
         sanitized = text
-        for pattern in SENSITIVE_PATTERNS:
-            sanitized = pattern.sub(REDACTED_REPLACEMENT, sanitized)
+        for pattern, replacement in SENSITIVE_PATTERNS:
+            sanitized = pattern.sub(replacement, sanitized)
         return sanitized
 
     @classmethod

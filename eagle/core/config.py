@@ -90,10 +90,10 @@ class AIConfig(BaseModel):
     """AI reasoning engine configuration."""
 
     provider: str = Field(
-        default="ollama",
-        description="Active AI provider ('ollama', 'auto', 'openai', 'gemini', 'anthropic', 'groq', 'mock')",
+        default="openai",
+        description="Active AI provider ('openai', 'groq', 'ollama', 'auto', 'mock')",
     )
-    model_name: str = Field(default="qwen2.5:3b", description="Model identifier")
+    model_name: str = Field(default="gpt-4o-mini", description="Model identifier")
     temperature: float = Field(default=0.7, ge=0.0, le=2.0, description="Sampling temperature")
     max_tokens: int = Field(default=1024, ge=1, le=8192, description="Maximum generation tokens")
     system_prompt: str = Field(
@@ -114,6 +114,9 @@ class AIConfig(BaseModel):
     timeout_seconds: float = Field(
         default=30.0, ge=1.0, le=120.0, description="Network timeout in seconds"
     )
+    max_retries: int = Field(
+        default=2, ge=0, le=5, description="Maximum retries for transient provider failures"
+    )
     max_conversation_turns: int = Field(
         default=20, ge=1, le=100, description="Maximum conversation history turns to retain"
     )
@@ -124,6 +127,16 @@ class AIConfig(BaseModel):
         default=False,
         description="Enforce strict offline mode (prohibits cloud AI and network requests)",
     )
+
+    @property
+    def masked_api_key(self) -> str | None:
+        """Return a masked representation of the configured API key for safe UI and logging."""
+        if not self.api_key:
+            return None
+        key = self.api_key.strip()
+        if len(key) <= 8:
+            return "********"
+        return f"{key[:4]}...{key[-4:]}"
 
 
 class SecurityConfig(BaseModel):
@@ -337,6 +350,21 @@ def load_config(
         primary_cfg, primary_err = _validate_config_file(path)
 
     if primary_cfg is not None:
+        # Migrate any legacy plain-text API key to secure credential storage
+        if primary_cfg.ai.api_key:
+            from eagle.core.credentials import store_credential
+
+            try:
+                store_credential(primary_cfg.ai.provider, primary_cfg.ai.api_key)
+                primary_cfg.ai.api_key = None
+                save_config(primary_cfg, path)
+                logger.info(
+                    "Migrated legacy plain-text API key for '%s' to secure credential storage.",
+                    primary_cfg.ai.provider,
+                )
+            except Exception as mig_err:
+                logger.warning("Could not migrate legacy API key securely: %s", mig_err)
+
         # Reconcile persisted config if allowed directories changed (e.g. relocated Documents)
         try:
             with open(path, encoding="utf-8") as f:
@@ -453,7 +481,25 @@ def save_config(config: EagleConfig, config_path: Path | str | None = None) -> N
 
     # Serialize and validate the new configuration before touching disk
     try:
-        json_data = config.model_dump_json(indent=2)
+        # Security: Never write credentials in plaintext to config.json
+        config_to_save = config.model_copy(deep=True)
+        if config_to_save.ai.api_key:
+            from eagle.core.credentials import store_credential
+
+            try:
+                store_credential(config_to_save.ai.provider, config_to_save.ai.api_key)
+            except Exception as cred_err:
+                logger.error(
+                    "Could not store credential securely for '%s': %s",
+                    config_to_save.ai.provider,
+                    cred_err,
+                )
+                raise ConfigurationError(
+                    f"Refusing to discard API key for '{config_to_save.ai.provider}' because secure credential storage failed: {cred_err}"
+                ) from cred_err
+            config_to_save.ai.api_key = None
+
+        json_data = config_to_save.model_dump_json(indent=2)
         # Pre-validate dumped JSON
         EagleConfig.model_validate_json(json_data)
     except Exception as exc:

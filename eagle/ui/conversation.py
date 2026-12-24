@@ -98,7 +98,10 @@ class ToolExecutionCard(QFrame):
         "web_search": "🔍 [SEARCH]",
         "list_files": "📁 [FILES]",
         "inspect_file": "📄 [INSPECT]",
+        "open_folder": "📂 [FOLDER]",
         "system_info": "💻 [SYSTEM]",
+        "volume_control": "🔊 [VOLUME]",
+        "brightness_control": "☀️ [BRIGHTNESS]",
     }
 
     def __init__(

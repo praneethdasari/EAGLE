@@ -23,7 +23,7 @@ class StatusPanelWidget(QFrame):
 
     def __init__(self, config: EagleConfig | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.config = config or EagleConfig()
+        self._config = config or EagleConfig()
         self.setObjectName("StatusPanel")
         self.setFixedWidth(260)
 
@@ -139,36 +139,36 @@ class StatusPanelWidget(QFrame):
         )
         config_layout.addWidget(config_header)
 
-        provider_name = self.config.ai.provider.upper()
-        model_name = self.config.ai.model_name
+        provider_name = self._config.ai.provider.upper()
+        model_name = self._config.ai.model_name
         self._provider_label = QLabel(f"AI: {provider_name} ({model_name})")
         self._provider_label.setStyleSheet(f"font-size: 11px; color: {PALETTE.TEXT_SECONDARY};")
         config_layout.addWidget(self._provider_label)
 
         self._offline_mode_badge = QLabel(
-            "🔒 Offline Mode Active" if self.config.ai.offline_mode else "🌐 Network Enabled"
+            "🔒 Strict Offline Mode" if self._config.ai.offline_mode else "🌐 Network Enabled"
         )
         self._offline_mode_badge.setStyleSheet(
-            f"font-size: 10px; font-weight: bold; color: {PALETTE.ACCENT_CYAN if self.config.ai.offline_mode else PALETTE.TEXT_MUTED};"
+            f"font-size: 10px; font-weight: bold; color: {PALETTE.ACCENT_CYAN if self._config.ai.offline_mode else PALETTE.TEXT_MUTED};"
         )
         config_layout.addWidget(self._offline_mode_badge)
 
-        app_count = len(self.config.security.allowed_applications)
-        dir_count = len(self.config.security.allowed_directories)
-        tools_summary = QLabel(f"Allowed: {app_count} Apps • {dir_count} Dirs")
-        tools_summary.setStyleSheet(f"font-size: 11px; color: {PALETTE.TEXT_SECONDARY};")
-        config_layout.addWidget(tools_summary)
+        app_count = len(self._config.security.allowed_applications)
+        dir_count = len(self._config.security.allowed_directories)
+        self._tools_summary = QLabel(f"Allowed: {app_count} Apps • {dir_count} Dirs")
+        self._tools_summary.setStyleSheet(f"font-size: 11px; color: {PALETTE.TEXT_SECONDARY};")
+        config_layout.addWidget(self._tools_summary)
 
         confirm_text = (
             "Confirm Sensitive: ON"
-            if self.config.security.confirm_sensitive_actions
+            if self._config.security.confirm_sensitive_actions
             else "Confirm: OFF"
         )
-        confirm_label = QLabel(confirm_text)
-        confirm_label.setStyleSheet(
-            f"font-size: 10px; color: {PALETTE.ACCENT_GREEN if self.config.security.confirm_sensitive_actions else PALETTE.ACCENT_RED};"
+        self._confirm_label = QLabel(confirm_text)
+        self._confirm_label.setStyleSheet(
+            f"font-size: 10px; color: {PALETTE.ACCENT_GREEN if self._config.security.confirm_sensitive_actions else PALETTE.ACCENT_RED};"
         )
-        config_layout.addWidget(confirm_label)
+        config_layout.addWidget(self._confirm_label)
 
         layout.addWidget(config_section)
 
@@ -179,6 +179,45 @@ class StatusPanelWidget(QFrame):
         self._telemetry_timer.timeout.connect(self.refresh_telemetry)
         self._telemetry_timer.start(2500)
         self.refresh_telemetry()
+
+    @property
+    def config(self) -> EagleConfig:
+        """Return the active configuration object."""
+        return self._config
+
+    @config.setter
+    def config(self, new_config: EagleConfig) -> None:
+        """Update active configuration and refresh dependent UI labels immediately."""
+        self._config = new_config
+        self._sync_config_widgets()
+
+    def _sync_config_widgets(self) -> None:
+        """Update static configuration labels to match active self._config."""
+        provider_name = self._config.ai.provider.upper()
+        model_name = self._config.ai.model_name
+        self._provider_label.setText(f"AI: {provider_name} ({model_name})")
+        if self._config.ai.offline_mode:
+            self._offline_mode_badge.setText("🔒 Strict Offline Mode")
+            self._offline_mode_badge.setStyleSheet(
+                f"font-size: 10px; font-weight: bold; color: {PALETTE.ACCENT_CYAN};"
+            )
+        else:
+            self._offline_mode_badge.setText("🌐 Network Enabled")
+            self._offline_mode_badge.setStyleSheet(
+                f"font-size: 10px; color: {PALETTE.TEXT_MUTED};"
+            )
+        app_count = len(self._config.security.allowed_applications)
+        dir_count = len(self._config.security.allowed_directories)
+        self._tools_summary.setText(f"Allowed: {app_count} Apps • {dir_count} Dirs")
+        confirm_text = (
+            "Confirm Sensitive: ON"
+            if self._config.security.confirm_sensitive_actions
+            else "Confirm: OFF"
+        )
+        self._confirm_label.setText(confirm_text)
+        self._confirm_label.setStyleSheet(
+            f"font-size: 10px; color: {PALETTE.ACCENT_GREEN if self._config.security.confirm_sensitive_actions else PALETTE.ACCENT_RED};"
+        )
 
     def update_state(self, state: str, reason: str = "") -> None:
         """Update active assistant state presentation."""
@@ -234,16 +273,22 @@ class StatusPanelWidget(QFrame):
 
     def update_ai_status(self, provider_status: dict[str, Any]) -> None:
         """Dynamically update AI provider, model, and health status indicators."""
-        provider = str(provider_status.get("provider", "UNKNOWN")).upper()
-        model = str(provider_status.get("model", ""))
+        raw_provider = provider_status.get("provider")
+        provider = (str(raw_provider).upper() if raw_provider else self._config.ai.provider.upper())
+        raw_model = provider_status.get("model")
+        model = str(raw_model) if raw_model else self._config.ai.model_name
+        is_avail = bool(provider_status.get("is_available", False))
         is_healthy = bool(provider_status.get("is_healthy", False))
-        offline = bool(provider_status.get("offline_mode", False))
+        offline = bool(provider_status.get("offline_mode", self._config.ai.offline_mode))
 
         if is_healthy:
-            self._provider_label.setText(f"AI: {provider} ({model})")
+            self._provider_label.setText(f"AI: {provider} ({model}) • Online")
             self._provider_label.setStyleSheet(f"font-size: 11px; color: {PALETTE.ACCENT_GREEN};")
+        elif not is_avail:
+            self._provider_label.setText(f"AI: {provider} (No API Key)")
+            self._provider_label.setStyleSheet(f"font-size: 11px; color: {PALETTE.ACCENT_GOLD};")
         else:
-            self._provider_label.setText(f"AI: {provider} (Offline)")
+            self._provider_label.setText(f"AI: {provider} (Unavailable)")
             self._provider_label.setStyleSheet(f"font-size: 11px; color: {PALETTE.ACCENT_RED};")
 
         if offline:

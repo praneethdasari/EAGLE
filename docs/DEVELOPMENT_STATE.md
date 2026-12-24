@@ -33,6 +33,8 @@
 | **Milestone 8.1** | Real-World Repair & Interaction Lifecycle | **Completed** | 100% | 9 tests (159 total) |
 | **Phase 3 Repairs** | Audio/TTS/STT Pipeline & Hardware Control | **Completed** | 100% | 13 tests (172 total) |
 | **Config Hardening** | Atomic Writes, Backup Rotation & Recovery | **Completed** | 100% | 10 tests (182 total) |
+| **STT VAD Repair** | Silero VAD Asset Packaging & Fallback | **Completed** | 100% | 3 tests (185 total) |
+| **Online Transition** | Online-First Provider-Independent Architecture | **Completed** | 100% | 5 tests (190 total) |
 | **Milestone 9** | Advanced AI Brain & Multi-Provider | Planned | 0% | Milestone 9 specs |
 | **Milestone 10** | Advanced Windows Desktop Automation | Planned | 0% | Milestone 10 specs |
 | **Milestone 11** | Browser Intelligence (Playwright) | Planned | 0% | Milestone 11 specs |
@@ -42,8 +44,8 @@
 | **Milestone 15** | Autonomous Agent Execution Framework | Planned | 0% | Milestone 15 specs |
 | **Milestone 16** | Production Hardening & Release Verification | Planned | 0% | Milestone 16 specs |
 
-**Total Automated Test Count**: **182 passed** (100% pass rate in ~9s across 18 modules)  
-**Static Analysis**: Ruff clean (0 errors), Ruff format (clean), Mypy clean (0 errors across 33 source files).
+**Total Automated Test Count**: **190 passed** (100% pass rate across 18 modules)  
+**Static Analysis**: Ruff clean (0 errors), Ruff format (clean), Mypy clean (0 errors across 55 source files in eagle and tests).
 
 ---
 
@@ -115,4 +117,20 @@ All 8 approved repair tasks completed and verified:
 
 - Host audio devices: 30 detected, default input index 1.
 - SAPI5 speech synthesis voices: 2 native installed voices (`Microsoft David Desktop`, `Microsoft Zira Desktop`).
+
+---
+
+## 7. Online-First Provider-Independent Architecture Transition
+
+- **Online-First Priority**: Changed EAGLE's default development and runtime priority from offline-first to online-first. Default configuration sets `AIConfig.provider = "openai"` and `AIConfig.model_name = "gpt-4o-mini"`.
+- **Provider-Independent Abstraction**: Universal interface implemented in `BaseAIProvider` and `OpenAICompatibleProvider` supporting OpenAI (`gpt-4o-mini`, `gpt-4o`), Groq (`llama-3.3-70b-versatile`), and future cloud providers without coupling application logic to proprietary SDKs.
+- **Provider Health Diagnostics (`check_health()`)**: Validates endpoint connectivity and API keys against official model endpoints (e.g. `GET /v1/models` with Bearer authentication) without consuming completion tokens.
+- **Dynamic Reconfiguration (`reconfigure()`)**: In-memory reconfiguration allows instantaneous provider/model updates from GUI Settings without restarting the application.
+- **API Key Security**: Added `masked_api_key` property for safe display and logging (`sk-1...cdef`), preventing credentials from appearing in logs, exceptions, or git.
+- **Settings UI Enhancements**: Added provider selector, dynamic model default mapping, API key input with show/hide toggle, and a live "Test Connection" button with color-coded diagnostics.
+- **Status Panel Enhancements**: Real-time status display clearly distinguishing `Online`, `No API Key`, and `Unavailable` states with color coding.
+- **Zero Silent Fallback**: Prohibits silent substitution of mock AI or fallback providers in production. If credentials or network are unavailable, clear diagnostic speech and text are provided.
+- **Local Autonomy Preserved**: Faster-Whisper local STT with Silero VAD, Windows SAPI5 TTS, continuous listening with 5-second follow-up window, and local desktop automation (volume, brightness, application launch, folder navigation) remain fully functional without internet access.
+- **Future Offline Compatibility**: Preserved `OllamaProvider` for future optional offline AI support. Ollama is not required to run EAGLE.
+- **Verification Baseline**: 190/190 automated tests passing (100%), 0 Ruff errors, 0 Mypy errors across 55 source files, verified standalone PyInstaller executable `dist/EAGLE/EAGLE.exe` (SHA-256: `2cfd78a89895321f63e81b4624a8cf241b6acc62951dfc88251a77bbb398c3fd`).
 - Physical filesystem: `E:\Desktop\anti gravity projects\EAGLE` is active. `C:\Desktop` preserved with zero modifications per user instruction.

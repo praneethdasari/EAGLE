@@ -1,8 +1,13 @@
 """Web browsing and search automation tools for EAGLE."""
 
+import os
 import re
+import shutil
+import subprocess
+import sys
 import urllib.parse
 import webbrowser
+from pathlib import Path
 
 from pydantic import BaseModel, Field
 
@@ -16,20 +21,162 @@ logger = get_logger("tools.web")
 # Supported web protocols
 ALLOWED_SCHEMES = {"http", "https"}
 
+BROWSER_ALIASES: dict[str, tuple[str, str, list[str]]] = {
+    "brave": (
+        "brave",
+        "brave.exe",
+        [
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        ],
+    ),
+    "chrome": (
+        "chrome",
+        "chrome.exe",
+        [
+            r"Google\Chrome\Application\chrome.exe",
+        ],
+    ),
+    "google chrome": (
+        "chrome",
+        "chrome.exe",
+        [
+            r"Google\Chrome\Application\chrome.exe",
+        ],
+    ),
+    "edge": (
+        "edge",
+        "msedge.exe",
+        [
+            r"Microsoft\Edge\Application\msedge.exe",
+        ],
+    ),
+    "msedge": (
+        "edge",
+        "msedge.exe",
+        [
+            r"Microsoft\Edge\Application\msedge.exe",
+        ],
+    ),
+    "microsoft edge": (
+        "edge",
+        "msedge.exe",
+        [
+            r"Microsoft\Edge\Application\msedge.exe",
+        ],
+    ),
+    "firefox": (
+        "firefox",
+        "firefox.exe",
+        [
+            r"Mozilla Firefox\firefox.exe",
+        ],
+    ),
+}
+
+
+def resolve_browser_executable(browser_name: str) -> str | None:
+    """Safely locate an explicitly requested browser executable without silent substitution."""
+    key = browser_name.strip().lower()
+    if not key or key == "default":
+        return None
+
+    spec = BROWSER_ALIASES.get(key)
+    if not spec:
+        return None
+
+    canonical, exe_name, rel_paths = spec
+
+    # 1. Check PATH
+    found_on_path = shutil.which(exe_name) or shutil.which(canonical)
+    if found_on_path:
+        return found_on_path
+
+    if sys.platform == "win32":
+        # 2. Check Windows App Paths registry keys (HKCU then HKLM)
+        try:
+            import winreg
+
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                reg_subkey = (
+                    rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+                )
+                try:
+                    with winreg.OpenKey(root, reg_subkey) as reg_key:
+                        raw_path, _ = winreg.QueryValueEx(reg_key, "")
+                        candidate = Path(str(raw_path).strip('"'))
+                        if candidate.is_file():
+                            return str(candidate)
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+        # 3. Check standard install directories
+        roots = [
+            os.environ.get("ProgramFiles"),
+            os.environ.get("ProgramFiles(x86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ]
+        for base in roots:
+            if not base:
+                continue
+            for rel in rel_paths:
+                candidate = Path(base) / rel
+                try:
+                    if candidate.is_file():
+                        return str(candidate)
+                except OSError:
+                    continue
+
+    return None
+
+
+def _open_url_in_browser(safe_url: str, browser: str | None = None) -> tuple[bool, str]:
+    """Open a validated URL in either an explicit browser or the OS default browser.
+
+    Never silently substitutes a different browser when an explicit browser is requested.
+    """
+    req_browser = (browser or "").strip().lower()
+    if req_browser and req_browser != "default":
+        spec = BROWSER_ALIASES.get(req_browser)
+        if not spec:
+            return False, f"Unsupported browser '{browser}'. Supported: brave, chrome, edge, firefox."
+        canonical = spec[0]
+        exe_path = resolve_browser_executable(canonical)
+        if not exe_path:
+            return (
+                False,
+                f"Requested browser '{canonical}' is not installed or could not be located on this system.",
+            )
+        subprocess.Popen([exe_path, safe_url], close_fds=True)
+        return True, canonical
+
+    opened = webbrowser.open(safe_url, new=2)
+    if not opened:
+        return False, "Operating system default browser failed to open the requested URL."
+    return True, "default browser"
+
 
 class OpenWebsiteArgs(BaseModel):
-    """Arguments for opening a website in the default browser."""
+    """Arguments for opening a website in a web browser."""
 
     url: str = Field(
         description="Full HTTP or HTTPS web address to open (e.g. 'https://github.com')"
     )
+    browser: str | None = Field(
+        default=None,
+        description="Optional explicit browser: 'brave', 'chrome', 'edge', 'firefox', or 'default'",
+    )
 
 
 class OpenWebsiteTool(BaseTool):
-    """Tool to open validated HTTP/HTTPS URLs in the operating system default browser."""
+    """Tool to open validated HTTP/HTTPS URLs in the requested or default browser."""
 
     name = "open_website"
-    description = "Open an approved website in the user's default web browser."
+    description = (
+        "Open a validated website URL in the user's default web browser or a specified browser "
+        "('brave', 'chrome', 'edge', 'firefox')."
+    )
     parameters_schema = OpenWebsiteArgs
     is_sensitive = False
 
@@ -99,23 +246,28 @@ class OpenWebsiteTool(BaseTool):
                 metadata={"url": raw_url, "blocked": True},
             )
 
-        logger.info("Opening URL in default browser: %s", safe_url)
+        logger.info("Opening URL '%s' (browser=%s)", safe_url, args.browser or "default")
         try:
-            success = webbrowser.open(safe_url, new=2)  # new=2 -> new tab if possible
-            if not success:
-                logger.warning("webbrowser.open returned False for: %s", safe_url)
+            opened, browser_label = _open_url_in_browser(safe_url, browser=args.browser)
+            if not opened:
+                logger.warning("Failed to open '%s': %s", safe_url, browser_label)
+                return ToolResult(
+                    success=False,
+                    error=browser_label,
+                    metadata={"url": safe_url, "browser": args.browser or "default"},
+                )
 
             return ToolResult(
                 success=True,
-                output=f"Navigated to '{safe_url}' in default browser.",
-                metadata={"url": safe_url},
+                output=f"Navigated to '{safe_url}' in {browser_label}.",
+                metadata={"url": safe_url, "browser": browser_label},
             )
         except Exception as exc:
             logger.error("Failed to open browser for '%s': %s", safe_url, exc)
             return ToolResult(
                 success=False,
                 error=f"Failed to open browser: {exc}",
-                metadata={"url": safe_url},
+                metadata={"url": safe_url, "browser": args.browser or "default"},
             )
 
 
@@ -126,12 +278,17 @@ class WebSearchArgs(BaseModel):
     provider: str = Field(
         default="google", description="Search engine ('google', 'duckduckgo', 'bing')"
     )
+    browser: str | None = Field(
+        default=None,
+        description="Optional explicit browser: 'brave', 'chrome', 'edge', 'firefox', or 'default'",
+    )
 
 
 # Patterns matching API keys, tokens, passwords, or local file paths
 SENSITIVE_QUERY_PATTERNS = [
     re.compile(
-        r"\b(?:sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|bearer\s+[a-zA-Z0-9\-_]{20,})\b",
+        r"\b(?:sk-[a-zA-Z0-9_-]{20,}|gsk_[a-zA-Z0-9_-]{20,}|sk-ant-[a-zA-Z0-9_-]{20,}|"
+        r"ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z-_]{35}|bearer\s+[a-zA-Z0-9\-_]{20,})\b",
         re.IGNORECASE,
     ),
     re.compile(r"\bpassword\s*[:=]\s*\S+", re.IGNORECASE),
@@ -144,7 +301,10 @@ class WebSearchTool(BaseTool):
     """Tool to perform web searches using configured search providers."""
 
     name = "web_search"
-    description = "Search the web for information using a search engine."
+    description = (
+        "Search the web for information using a search engine in the default or specified browser "
+        "('brave', 'chrome', 'edge', 'firefox')."
+    )
     parameters_schema = WebSearchArgs
     is_sensitive = False
 
@@ -186,13 +346,34 @@ class WebSearchTool(BaseTool):
         base_url = self.SEARCH_PROVIDERS[provider]
         search_url = f"{base_url}{urllib.parse.quote_plus(query)}"
 
-        logger.info("Executing web search via %s for query: '%s'", provider, query)
+        logger.info(
+            "Executing web search via %s for query: '%s' (browser=%s)",
+            provider,
+            query,
+            args.browser or "default",
+        )
         try:
-            webbrowser.open(search_url, new=2)
+            opened, browser_label = _open_url_in_browser(search_url, browser=args.browser)
+            if not opened:
+                logger.warning("Failed to launch search '%s': %s", query, browser_label)
+                return ToolResult(
+                    success=False,
+                    error=browser_label,
+                    metadata={
+                        "query": query,
+                        "provider": provider,
+                        "browser": args.browser or "default",
+                    },
+                )
             return ToolResult(
                 success=True,
-                output=f"Opened search for '{query}' on {provider}.",
-                metadata={"query": query, "provider": provider, "url": search_url},
+                output=f"Opened search for '{query}' on {provider} in {browser_label}.",
+                metadata={
+                    "query": query,
+                    "provider": provider,
+                    "url": search_url,
+                    "browser": browser_label,
+                },
             )
         except Exception as exc:
             logger.error("Failed to execute web search for '%s': %s", query, exc)

@@ -58,14 +58,27 @@ class LaunchAppTool(BaseTool):
         if target in allowed:
             return target, allowed[target]
 
-        # 2. Match on alias (exact, prefix >= 3 chars, or word in command)
+        # 2. Match exact case-insensitive key, explicit unambiguous alias prefix (>=3 chars),
+        #    or standalone single-app phrase (e.g. "notepad app", "my calculator")
+        known_aliases = {
+            "calc": "calculator",
+            "note": "notepad",
+            "edge": "browser",
+            "msedge": "browser",
+            "file explorer": "explorer",
+        }
+        if target in known_aliases and known_aliases[target] in allowed:
+            canonical = known_aliases[target]
+            return canonical, allowed[canonical]
+
+        words = target.split()
         for alias, exe_path in allowed.items():
             alias_lower = alias.lower()
             if target == alias_lower:
                 return alias, exe_path
-            if len(target) >= 3 and alias_lower.startswith(target):
+            if len(target) >= 3 and alias_lower.startswith(target) and len(words) == 1:
                 return alias, exe_path
-            if alias_lower in target.split():
+            if len(words) <= 2 and alias_lower in words and words != ["the"]:
                 return alias, exe_path
 
         # 3. Disallowed

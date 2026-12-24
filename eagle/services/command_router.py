@@ -9,6 +9,7 @@ from typing import Any
 
 from eagle.core.config import EagleConfig, SecurityConfig
 from eagle.core.events import (
+    AIResponseGeneratedEvent,
     EventBus,
     SpeechOutputRequestedEvent,
     SpeechTranscribedEvent,
@@ -63,6 +64,54 @@ FILLER_PREFIXES = [
     r"^(?:i\s+want\s+you\s+to\s+|i\s+need\s+you\s+to\s+|go\s+ahead\s+and\s+)",
 ]
 
+# Explicit browser directives at the end of web open / search commands
+_BROWSER_DIRECTIVE_PATTERN = re.compile(
+    r"\s+(?:in|using|with|on|via)\s+(?:the\s+)?(google\s+chrome|microsoft\s+edge|brave|chrome|edge|msedge|firefox)(?:\s+browser)?$",
+    re.IGNORECASE,
+)
+
+# Canonical URLs for common bare website names
+WELL_KNOWN_SITES: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "github": "https://github.com",
+    "gmail": "https://mail.google.com",
+    "reddit": "https://www.reddit.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "stackoverflow": "https://stackoverflow.com",
+    "stack overflow": "https://stackoverflow.com",
+    "twitter": "https://twitter.com",
+    "x": "https://x.com",
+    "linkedin": "https://www.linkedin.com",
+    "netflix": "https://www.netflix.com",
+    "amazon": "https://www.amazon.com",
+}
+
+# Safe unambiguous aliases for allowlisted desktop apps
+APP_ALIASES: dict[str, str] = {
+    "calc": "calculator",
+    "note": "notepad",
+    "edge": "browser",
+    "msedge": "browser",
+    "file explorer": "explorer",
+}
+
+
+def extract_browser_directive(text: str) -> tuple[str, str | None]:
+    """Strip a trailing explicit browser directive (e.g. 'in brave') and return (cleaned, browser)."""
+    match = _BROWSER_DIRECTIVE_PATTERN.search(text.strip())
+    if not match:
+        return text.strip(), None
+    raw_browser = match.group(1).lower().strip()
+    if raw_browser == "google chrome":
+        browser = "chrome"
+    elif raw_browser in ("microsoft edge", "msedge"):
+        browser = "edge"
+    else:
+        browser = raw_browser
+    cleaned = text[: match.start()].strip()
+    return cleaned, browser
+
 
 def normalize_command_text(text: str) -> str:
     """Normalize input command text by stripping noise, fillers, and extra whitespace."""
@@ -77,6 +126,20 @@ def normalize_command_text(text: str) -> str:
     # Normalize multiple whitespaces
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned
+
+
+SAFETY_CONTROL_ACTIONS = frozenset(
+    {
+        "exit",
+        "quit",
+        "goodbye",
+        "stop",
+        "cancel",
+        "terminate",
+        "shut_down",
+        "close_eagle",
+    }
+)
 
 
 class CommandRouter:
@@ -123,15 +186,15 @@ class CommandRouter:
         if folder_route:
             return folder_route
 
-        # 3. Application Launch
-        app_route = self._check_app_launch(normalized, raw_text)
-        if app_route:
-            return app_route
-
-        # 3. Direct Website Opening
+        # 3. Direct Website Opening (evaluated before general app launch to protect web domains)
         web_open_route = self._check_web_open(normalized, raw_text)
         if web_open_route:
             return web_open_route
+
+        # 4. Application Launch
+        app_route = self._check_app_launch(normalized, raw_text)
+        if app_route:
+            return app_route
 
         # 4. Web Search
         web_search_route = self._check_web_search(normalized, raw_text)
@@ -233,12 +296,31 @@ class CommandRouter:
         target = match.group(1).strip()
         allowed_apps = self.security_config.allowed_applications
 
-        # Exact match or normalized key lookup
+        # Do not intercept natural-language phrases with prepositions/articles (e.g. "open the discussion about AI")
+        words = target.split()
+        if len(words) > 2 or any(w in ("about", "regarding", "discussion", "between") for w in words):
+            return None
+
+        # Explicit alias lookup (e.g. "calc" -> "calculator")
+        if target in APP_ALIASES and APP_ALIASES[target] in allowed_apps:
+            alias_key = APP_ALIASES[target]
+            return CommandRoute(
+                intent=CommandIntent.APP_LAUNCH,
+                raw_text=raw,
+                normalized_text=text,
+                action_name="launch_app",
+                parameters={"app_name": alias_key, "executable": allowed_apps[alias_key]},
+                confidence=0.95,
+                matched_rule="app_launch",
+            )
+
+        # Exact match or unambiguous standalone word match (never loose 1-char substring matching)
         for app_alias, app_exec in allowed_apps.items():
+            alias_lower = app_alias.lower()
             if (
-                target == app_alias.lower()
-                or target in app_alias.lower()
-                or app_alias.lower() in target
+                target == alias_lower
+                or (len(target) >= 3 and len(words) == 1 and alias_lower.startswith(target))
+                or (len(words) <= 2 and alias_lower in words)
             ):
                 return CommandRoute(
                     intent=CommandIntent.APP_LAUNCH,
@@ -250,52 +332,89 @@ class CommandRouter:
                     matched_rule="app_launch",
                 )
 
-        # If user asked to open an app not in allowlist
-        return CommandRoute(
-            intent=CommandIntent.APP_LAUNCH,
-            raw_text=raw,
-            normalized_text=text,
-            action_name="launch_app",
-            parameters={"app_name": target, "is_allowed": False},
-            confidence=0.8,
-            matched_rule="unregistered_app_launch",
-        )
+        # Single-word unknown target (e.g. "open dangerous_game") -> flag as unregistered app
+        if len(words) == 1 and target not in ("it", "this", "that", "one", "up"):
+            return CommandRoute(
+                intent=CommandIntent.APP_LAUNCH,
+                raw_text=raw,
+                normalized_text=text,
+                action_name="launch_app",
+                parameters={"app_name": target, "is_allowed": False},
+                confidence=0.8,
+                matched_rule="unregistered_app_launch",
+            )
+
+        return None
 
     def _check_web_open(self, text: str, raw: str) -> CommandRoute | None:
-        # Matches: "go to github.com", "open https://python.org", "navigate to wikipedia.org"
+        # Strip explicit trailing browser directive (e.g. "in brave", "using chrome")
+        stripped, browser = extract_browser_directive(text)
+
+        # 1. Explicit URL/domain: "go to github.com", "open https://python.org", "open youtube.com in brave"
         match = re.match(
             r"^(?:go\s+to|open|navigate\s+to)\s+((?:https?:\/\/)?(?:[a-zA-Z0-9\-]+\.)+[a-zA-Z]{2,}(?:\/[^\s]*)?)$",
-            text,
+            stripped,
         )
         if match:
             url = match.group(1).strip()
             if not url.startswith("http://") and not url.startswith("https://"):
                 url = f"https://{url}"
+            params: dict[str, Any] = {"url": url}
+            if browser:
+                params["browser"] = browser
             return CommandRoute(
                 intent=CommandIntent.WEB_OPEN,
                 raw_text=raw,
                 normalized_text=text,
                 action_name="open_website",
-                parameters={"url": url},
+                parameters=params,
                 confidence=0.95,
                 matched_rule="direct_web_open",
             )
+
+        # 2. Well-known bare site names: "open youtube", "open youtube in brave", "go to github"
+        site_match = re.match(
+            r"^(?:go\s+to|open|navigate\s+to)\s+(?:the\s+)?([a-zA-Z0-9\s]+?)(?:\s+website|\s+site)?$",
+            stripped,
+        )
+        if site_match:
+            site_name = site_match.group(1).strip().lower()
+            if site_name in WELL_KNOWN_SITES:
+                params = {"url": WELL_KNOWN_SITES[site_name]}
+                if browser:
+                    params["browser"] = browser
+                return CommandRoute(
+                    intent=CommandIntent.WEB_OPEN,
+                    raw_text=raw,
+                    normalized_text=text,
+                    action_name="open_website",
+                    parameters=params,
+                    confidence=0.95,
+                    matched_rule="known_site_web_open",
+                )
+
         return None
 
     def _check_web_search(self, text: str, raw: str) -> CommandRoute | None:
-        # Matches: "search the web for python", "search for quantum computing", "google machine learning", "look up recipes"
+        # Matches: "search the web for python", "search for quantum computing in brave", "google machine learning"
+        stripped, browser = extract_browser_directive(text)
         match = re.match(
             r"^(?:search(?:\s+(?:the\s+web|google))?(?:\s+for)?|look\s+up|google)\s+(.+)$",
-            text,
+            stripped,
         )
         if match:
             query = match.group(1).strip()
+            if not query:
+                return None
+            params: dict[str, Any] = {"query": query}
+            if browser:
+                params["browser"] = browser
             return CommandRoute(
                 intent=CommandIntent.WEB_SEARCH,
                 raw_text=raw,
                 normalized_text=text,
                 action_name="web_search",
-                parameters={"query": query},
+                parameters=params,
                 confidence=0.95,
                 matched_rule="web_search",
             )
@@ -566,11 +685,12 @@ class CommandRouter:
     # Dispatch & Event Handlers
     # ------------------------------------------------------------------
 
-    def dispatch(self, route: CommandRoute) -> None:
+    def dispatch(self, route: CommandRoute, origin: str = "voice") -> None:
         """Dispatch a resolved command route to tools, vocal confirmation, or event bus."""
         logger.info(
-            "Dispatching route [%s] - Action: %s - Params: %s",
+            "Dispatching route [%s] (origin=%s) - Action: %s - Params: %s",
             route.intent.value,
+            origin,
             route.action_name,
             route.parameters,
         )
@@ -579,43 +699,71 @@ class CommandRouter:
             return
 
         if route.intent == CommandIntent.SYSTEM_CONTROL:
-            self.event_bus.publish(SpeechOutputRequestedEvent(text="Stopping EAGLE."))
+            self.event_bus.publish(
+                SpeechOutputRequestedEvent(text="Stopping EAGLE.", origin=origin)
+            )
             self.event_bus.publish(StateChangedEvent(old_state="ACTIVE", new_state="IDLE"))
             return
 
         if route.intent == CommandIntent.APP_LAUNCH:
             app_name = route.parameters.get("app_name", "")
             if route.parameters.get("is_allowed") is False:
+                # If AI orchestrator is available, let AI reasoning handle it instead of rigid rejection
+                if self.ai_orchestrator and self.ai_orchestrator.is_available():
+                    logger.info("Unregistered app launch '%s' forwarded to AI reasoning.", app_name)
+                    self.ai_orchestrator.process_query(route.raw_text, origin=origin)
+                    return
+
                 msg = f"Application '{app_name}' is not in the approved applications list."
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg))
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
             else:
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=f"Opening {app_name}."))
+                self.event_bus.publish(
+                    SpeechOutputRequestedEvent(text=f"Opening {app_name}.", origin=origin)
+                )
                 self.event_bus.publish(
                     ToolExecutionRequestedEvent(
                         tool_name="launch_app",
                         arguments=route.parameters,
+                        origin=origin,
                     )
                 )
             return
 
         if route.intent == CommandIntent.WEB_SEARCH:
             query = route.parameters.get("query", "")
-            self.event_bus.publish(SpeechOutputRequestedEvent(text=f"Searching for {query}."))
+            browser = route.parameters.get("browser")
+            tool_args: dict[str, Any] = {"query": query}
+            if browser:
+                tool_args["browser"] = browser
+            suffix = f" in {browser}" if browser else ""
+            self.event_bus.publish(
+                SpeechOutputRequestedEvent(text=f"Searching for {query}{suffix}.", origin=origin)
+            )
             self.event_bus.publish(
                 ToolExecutionRequestedEvent(
                     tool_name="web_search",
-                    arguments={"query": query},
+                    arguments=tool_args,
+                    origin=origin,
                 )
             )
             return
 
         if route.intent == CommandIntent.WEB_OPEN:
             url = route.parameters.get("url", "")
-            self.event_bus.publish(SpeechOutputRequestedEvent(text=f"Navigating to {url}."))
+            browser = route.parameters.get("browser")
+            tool_args = {"url": url}
+            if browser:
+                tool_args["browser"] = browser
+            suffix = f" in {browser}" if browser else ""
+            self.event_bus.publish(
+                SpeechOutputRequestedEvent(text=f"Navigating to {url}{suffix}.", origin=origin)
+            )
             self.event_bus.publish(
                 ToolExecutionRequestedEvent(
                     tool_name="open_website",
-                    arguments={"url": url},
+                    arguments=tool_args,
+                    origin=origin,
                 )
             )
             return
@@ -630,11 +778,12 @@ class CommandRouter:
                 msg = "Checking memory usage."
             else:
                 msg = "Checking system status."
-            self.event_bus.publish(SpeechOutputRequestedEvent(text=msg))
+            self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
             self.event_bus.publish(
                 ToolExecutionRequestedEvent(
                     tool_name="system_info",
                     arguments=route.parameters,
+                    origin=origin,
                 )
             )
             return
@@ -644,6 +793,7 @@ class CommandRouter:
                 ToolExecutionRequestedEvent(
                     tool_name="volume_control",
                     arguments=route.parameters,
+                    origin=origin,
                 )
             )
             return
@@ -653,6 +803,7 @@ class CommandRouter:
                 ToolExecutionRequestedEvent(
                     tool_name="brightness_control",
                     arguments=route.parameters,
+                    origin=origin,
                 )
             )
             return
@@ -667,32 +818,40 @@ class CommandRouter:
                         subprocess.Popen(["explorer.exe", str(folder_path)])
                         self.event_bus.publish(
                             SpeechOutputRequestedEvent(
-                                text=f"Opening {folder_name} in File Explorer."
+                                text=f"Opening {folder_name} in File Explorer.",
+                                origin=origin,
                             )
                         )
                     except Exception as exc:
                         logger.error("Failed to open folder %s: %s", folder_path, exc)
+                        msg = f"Could not open {folder_name}."
+                        self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                         self.event_bus.publish(
-                            SpeechOutputRequestedEvent(text=f"Could not open {folder_name}.")
+                            SpeechOutputRequestedEvent(text=msg, origin=origin)
                         )
                 else:
-                    self.event_bus.publish(
-                        SpeechOutputRequestedEvent(text=f"{folder_name} directory not found.")
-                    )
+                    msg = f"{folder_name} directory not found."
+                    self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                    self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
                 return
 
             if action == "inspect_file":
                 path = route.parameters.get("path", "")
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=f"Inspecting file {path}."))
+                self.event_bus.publish(
+                    SpeechOutputRequestedEvent(text=f"Inspecting file {path}.", origin=origin)
+                )
             else:
                 target_dir = route.parameters.get("directory", "")
                 dir_desc = f" in {target_dir}" if target_dir else ""
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=f"Listing files{dir_desc}."))
+                self.event_bus.publish(
+                    SpeechOutputRequestedEvent(text=f"Listing files{dir_desc}.", origin=origin)
+                )
 
             self.event_bus.publish(
                 ToolExecutionRequestedEvent(
                     tool_name=action,
                     arguments=route.parameters,
+                    origin=origin,
                 )
             )
             return
@@ -702,29 +861,93 @@ class CommandRouter:
                 logger.debug(
                     "Forwarding conversational command to AI reasoning: '%s'", route.raw_text
                 )
-                self.ai_orchestrator.process_query(route.raw_text)
+                self.ai_orchestrator.process_query(route.raw_text, origin=origin)
             else:
                 msg = (
                     "EAGLE AI reasoning is currently unavailable. "
+                    "Please configure an API key in Settings (⚙️) or switch to a local AI provider. "
                     "Supported direct commands (e.g. open notepad, list files, volume, brightness) remain active."
                 )
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg))
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
             return
 
-    def process_and_dispatch(self, text: str) -> CommandRoute:
-        """Convenience method to route and immediately dispatch a command."""
-        route = self.route(text)
-        self.dispatch(route)
+    def handle_message(self, raw_text: str, origin: str = "text") -> CommandRoute:
+        """Unified entry point for GUI text, voice transcription, and CLI messages.
+
+        Routing policy:
+        1. Unambiguous safety/exit system controls are dispatched immediately.
+        2. If the configured AI orchestrator is available, every other message goes
+           through AI reasoning and structured tool calling.
+        3. When AI is unavailable, approved deterministic local commands still execute;
+           all other inputs receive an explicit status/guidance message.
+        """
+        cleaned = raw_text.strip()
+        if not cleaned:
+            return CommandRoute(
+                intent=CommandIntent.UNKNOWN,
+                raw_text=raw_text,
+                normalized_text="",
+                confidence=0.0,
+                matched_rule="empty_input",
+            )
+
+        route = self.route(cleaned)
+        logger.info(
+            "Unified message routing (origin=%s): %s (Action: %s)",
+            origin,
+            route.intent.value,
+            route.action_name,
+        )
+
+        # 1. Unambiguous, safety-critical system controls
+        if (
+            route.intent == CommandIntent.SYSTEM_CONTROL
+            and route.action_name in SAFETY_CONTROL_ACTIONS
+        ):
+            self.dispatch(route, origin=origin)
+            return route
+
+        # 2. Primary generative AI reasoning pipeline
+        if self.ai_orchestrator and self.ai_orchestrator.is_available():
+            self.ai_orchestrator.process_query(cleaned, origin=origin)
+            return route
+
+        # 3. Deterministic approved local fallback when AI is unavailable
+        if route.is_actionable and route.parameters.get("is_allowed", True) is not False:
+            self.dispatch(route, origin=origin)
+            return route
+
+        # 4. AI unavailable and not an approved local action
+        if self.event_bus:
+            if (
+                route.intent == CommandIntent.APP_LAUNCH
+                and route.parameters.get("is_allowed") is False
+            ):
+                app_name = route.parameters.get("app_name", "")
+                msg = f"Application '{app_name}' is not in the approved applications list."
+            else:
+                msg = (
+                    "EAGLE AI reasoning is currently unavailable. "
+                    "Please configure an API key in Settings (⚙️) or ensure your local AI provider is running. "
+                    "Supported direct commands (e.g. open notepad, list files, volume, brightness) remain active."
+                )
+            self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+            self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
         return route
+
+    def process_and_dispatch(self, text: str, origin: str = "voice") -> CommandRoute:
+        """Route and dispatch a command via the unified conversation pipeline."""
+        return self.handle_message(text, origin=origin)
 
     def _handle_speech_transcribed(self, event: SpeechTranscribedEvent) -> None:
         """EventBus callback for transcribed voice speech."""
         if event.is_final and event.text.strip():
             logger.info("CommandRouter received voice transcription: '%s'", event.text)
-            self.process_and_dispatch(event.text)
+            self.handle_message(event.text, origin="voice")
 
     def _handle_text_command(self, event: TextCommandReceivedEvent) -> None:
         """EventBus callback for fallback text input."""
         if event.text.strip():
             logger.info("CommandRouter received text command: '%s'", event.text)
-            self.process_and_dispatch(event.text)
+            self.handle_message(event.text, origin="text")

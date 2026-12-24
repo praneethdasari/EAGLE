@@ -2,7 +2,14 @@
 
 from eagle.tools.apps import LaunchAppArgs, LaunchAppTool
 from eagle.tools.base import BaseTool, EmptyParameters, ToolResult
-from eagle.tools.files import InspectFileArgs, InspectFileTool, ListFilesArgs, ListFilesTool
+from eagle.tools.files import (
+    InspectFileArgs,
+    InspectFileTool,
+    ListFilesArgs,
+    ListFilesTool,
+    OpenFolderArgs,
+    OpenFolderTool,
+)
 from eagle.tools.registry import ToolRegistry
 from eagle.tools.system import (
     BrightnessControlArgs,
@@ -33,6 +40,8 @@ __all__ = [
     "ListFilesArgs",
     "InspectFileTool",
     "InspectFileArgs",
+    "OpenFolderTool",
+    "OpenFolderArgs",
     # System info & hardware control
     "SystemInfoTool",
     "SystemInfoArgs",

@@ -3,6 +3,7 @@
 
 import sys
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files
 
 block_cipher = None
 
@@ -13,7 +14,7 @@ ROOT_DIR = Path.cwd()
 datas = [
     (str(ROOT_DIR / "README.md"), "."),
     (str(ROOT_DIR / ".env.example"), "."),
-]
+] + collect_data_files("faster_whisper")
 
 # Essential hidden imports for dynamic and C-extension dependencies
 hiddenimports = [
@@ -25,7 +26,7 @@ hiddenimports = [
     "sounddevice",
     "_cffi_backend",
     "cffi",
-    # Windows Text-to-Speech (SAPI5)
+    # Windows Text-to-Speech (SAPI5) & Credentials
     "pyttsx3",
     "pyttsx3.drivers",
     "pyttsx3.drivers.sapi5",
@@ -33,6 +34,12 @@ hiddenimports = [
     "comtypes.client",
     "win32com",
     "win32com.client",
+    "win32cred",
+    "win32crypt",
+    "win32timezone",
+    "win32con",
+    "winerror",
+    "pywintypes",
     # Pydantic v2 core
     "pydantic",
     "pydantic.deprecated",
@@ -58,6 +65,7 @@ hiddenimports = [
     "eagle.main",
     "eagle.core",
     "eagle.core.config",
+    "eagle.core.credentials",
     "eagle.core.events",
     "eagle.core.exceptions",
     "eagle.core.logging",

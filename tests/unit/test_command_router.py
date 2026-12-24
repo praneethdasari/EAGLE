@@ -1,5 +1,9 @@
 """Unit tests for eagle.services.command_router."""
 
+from typing import Any
+
+import pytest
+
 from eagle.core.events import (
     EventBus,
     SpeechOutputRequestedEvent,
@@ -207,7 +211,7 @@ def test_known_folder_navigation_routing() -> None:
     assert r_docs.parameters["folder_path"] == str(get_documents_dir())
 
 
-def test_known_folder_dispatch_popen(monkeypatch) -> None:
+def test_known_folder_dispatch_popen(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify dispatching open_folder launches explorer.exe and announces vocal confirmation."""
     import subprocess
 
@@ -216,9 +220,9 @@ def test_known_folder_dispatch_popen(monkeypatch) -> None:
     bus.subscribe(SpeechOutputRequestedEvent, lambda e: spoken_events.append(e))
 
     router = CommandRouter(event_bus=bus)
-    popen_args = []
+    popen_args: list[Any] = []
 
-    def mock_popen(args, **kwargs):
+    def mock_popen(args: Any, **kwargs: Any) -> None:
         popen_args.append(args)
 
     monkeypatch.setattr(subprocess, "Popen", mock_popen)

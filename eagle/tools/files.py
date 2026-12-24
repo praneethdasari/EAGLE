@@ -1,6 +1,7 @@
 """Sandboxed filesystem tools enforcing strict directory containment and path safety."""
 
 import datetime
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ from pydantic import BaseModel, Field
 from eagle.core.config import SecurityConfig, is_path_within_allowed
 from eagle.core.exceptions import SecurityViolationError
 from eagle.core.logging import get_logger
+from eagle.core.paths import get_desktop_dir, get_documents_dir, get_downloads_dir
 from eagle.tools.base import BaseTool, ToolResult
 
 logger = get_logger("tools.files")
@@ -251,4 +253,94 @@ class InspectFileTool(BaseTool):
                 success=False,
                 error=f"Failed to inspect file '{resolved}': {exc}",
                 metadata={"path": str(resolved)},
+            )
+
+
+class OpenFolderArgs(BaseModel):
+    """Arguments for opening a known Windows folder or allowed directory in File Explorer."""
+
+    folder: str = Field(
+        description=(
+            "Folder name or path to open: 'downloads', 'documents', 'desktop', "
+            "or a directory path strictly inside allowed directories."
+        )
+    )
+
+
+class OpenFolderTool(BaseTool):
+    """Tool to open Windows Known Folders or approved directories in File Explorer."""
+
+    name = "open_folder"
+    description = (
+        "Open a known Windows folder ('downloads', 'documents', 'desktop') "
+        "or an approved directory in File Explorer."
+    )
+    parameters_schema = OpenFolderArgs
+    is_sensitive = False
+
+    def __init__(self, security_config: SecurityConfig | None = None) -> None:
+        self.security_config = security_config or SecurityConfig()
+
+    def _resolve_folder(self, raw_folder: str) -> tuple[Path, str]:
+        cleaned = raw_folder.strip()
+        if not cleaned:
+            raise SecurityViolationError("Folder name or path cannot be empty.")
+
+        lower_key = cleaned.lower().rstrip("s")
+        known_folders = {
+            "download": (get_downloads_dir(), "Downloads"),
+            "document": (get_documents_dir(), "Documents"),
+            "desktop": (get_desktop_dir(), "Desktop"),
+        }
+        if lower_key in known_folders:
+            return known_folders[lower_key]
+
+        resolved = Path(cleaned).resolve()
+        allowed = self.security_config.allowed_directories
+        if not is_path_within_allowed(resolved, allowed):
+            raise SecurityViolationError(
+                f"Access blocked: '{raw_folder}' is outside permitted directories.",
+                details={"requested_path": str(resolved), "allowed_directories": allowed},
+            )
+        return resolved, resolved.name or str(resolved)
+
+    def run(self, validated_args: BaseModel) -> ToolResult:
+        args: OpenFolderArgs = validated_args  # type: ignore[assignment]
+        try:
+            folder_path, display_name = self._resolve_folder(args.folder)
+        except SecurityViolationError as sec_err:
+            logger.warning("Blocked open_folder request '%s': %s", args.folder, sec_err)
+            return ToolResult(
+                success=False,
+                error=sec_err.message,
+                metadata={"folder": args.folder, "blocked": True},
+            )
+
+        if not folder_path.exists():
+            return ToolResult(
+                success=False,
+                error=f"{display_name} directory not found at '{folder_path}'.",
+                metadata={"folder_name": display_name, "folder_path": str(folder_path)},
+            )
+
+        if not folder_path.is_dir():
+            return ToolResult(
+                success=False,
+                error=f"Path '{folder_path}' is a file, not a folder.",
+                metadata={"folder_name": display_name, "folder_path": str(folder_path)},
+            )
+
+        try:
+            subprocess.Popen(["explorer.exe", str(folder_path)])
+            return ToolResult(
+                success=True,
+                output=f"Opened {display_name} in File Explorer.",
+                metadata={"folder_name": display_name, "folder_path": str(folder_path)},
+            )
+        except Exception as exc:
+            logger.error("Failed to open folder '%s': %s", folder_path, exc)
+            return ToolResult(
+                success=False,
+                error=f"Could not open {display_name}: {exc}",
+                metadata={"folder_name": display_name, "folder_path": str(folder_path)},
             )

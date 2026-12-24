@@ -38,6 +38,26 @@ def test_ollama_provider_initialization() -> None:
     assert provider_v1.model_name == "llama3.2"
 
 
+def test_ollama_provider_never_looks_up_openai_credentials() -> None:
+    """Verify OllamaProvider() establishes provider='ollama' before credential lookup."""
+    looked_up: list[str] = []
+
+    def fake_get_credential(provider_name: str) -> str | None:
+        looked_up.append(provider_name)
+        return None
+
+    with patch("eagle.core.credentials.get_credential", side_effect=fake_get_credential):
+        p_default = OllamaProvider()
+        p_wrong_cfg = OllamaProvider(config=AIConfig(provider="openai"))
+
+    assert p_default.config.provider == "ollama"
+    assert p_default.env_var == "OLLAMA_API_KEY"
+    assert p_wrong_cfg.config.provider == "ollama"
+    assert p_wrong_cfg.env_var == "OLLAMA_API_KEY"
+    assert "openai" not in looked_up
+    assert looked_up == ["ollama", "ollama"]
+
+
 def test_ollama_is_installed_detection() -> None:
     """Verify is_installed checks PATH and filesystem without raising exceptions."""
     result = OllamaProvider.is_installed()

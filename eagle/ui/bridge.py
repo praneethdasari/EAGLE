@@ -5,6 +5,7 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 
 from eagle.core.events import (
+    AIResponseGeneratedEvent,
     AudioLevelEvent,
     ErrorOccurredEvent,
     EventBus,
@@ -23,6 +24,7 @@ class EventBusQtBridge(QObject):
     sig_state_changed = Signal(str, str, str)  # old_state, new_state, reason
     sig_speech_transcribed = Signal(str, float)  # text, confidence
     sig_speech_output_requested = Signal(str)  # text
+    sig_ai_response = Signal(str)  # assistant response text directly to GUI
     sig_tool_requested = Signal(str, dict)  # tool_name, arguments
     sig_tool_completed = Signal(str, bool, str, float)  # tool_name, success, result, duration
     sig_error_occurred = Signal(str, str)  # message, subsystem
@@ -46,6 +48,9 @@ class EventBusQtBridge(QObject):
         def on_speech_output(event: SpeechOutputRequestedEvent) -> None:
             self.sig_speech_output_requested.emit(event.text)
 
+        def on_ai_response(event: AIResponseGeneratedEvent) -> None:
+            self.sig_ai_response.emit(event.text)
+
         def on_tool_requested(event: ToolExecutionRequestedEvent) -> None:
             self.sig_tool_requested.emit(event.tool_name, event.arguments)
 
@@ -61,6 +66,7 @@ class EventBusQtBridge(QObject):
             ListeningStateChangedEvent: on_state_changed,
             SpeechTranscribedEvent: on_speech_transcribed,
             SpeechOutputRequestedEvent: on_speech_output,
+            AIResponseGeneratedEvent: on_ai_response,
             ToolExecutionRequestedEvent: on_tool_requested,
             ToolExecutionCompletedEvent: on_tool_completed,
             ErrorOccurredEvent: on_error,

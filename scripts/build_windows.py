@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -30,6 +31,22 @@ def run_cmd(cmd: list[str], description: str) -> None:
         sys.exit(result.returncode)
 
 
+def _safe_rmtree(path: Path) -> None:
+    """Safely remove a directory tree, clearing read-only attributes on Windows."""
+    import os
+    import stat
+
+    def _on_exc(func: Any, fpath: str, exc_info: Any) -> None:
+        try:
+            os.chmod(fpath, stat.S_IWRITE)
+            func(fpath)
+        except Exception:
+            pass
+
+    if path.exists():
+        shutil.rmtree(path, onexc=_on_exc)
+
+
 def main() -> int:
     print("=" * 70)
     print("  EAGLE v0.1.0 — Windows 11 Release Packaging & Build Automation")
@@ -44,18 +61,20 @@ def main() -> int:
 
     # 2. Run Quality Checks
     run_cmd([python_exe, "-m", "pytest", "tests/unit"], "Running Automated Unit Tests")
-    run_cmd([python_exe, "-m", "ruff", "check", "eagle", "tests"], "Checking Code Quality (Ruff)")
-    run_cmd([python_exe, "-m", "mypy", "eagle", "tests"], "Checking Static Types (Mypy)")
+    run_cmd([python_exe, "-m", "ruff", "check", "--no-cache", "eagle", "tests"], "Checking Code Quality (Ruff)")
+    import tempfile
+    cache_dir = Path(tempfile.gettempdir()) / "mypy_cache"
+    run_cmd([python_exe, "-m", "mypy", "eagle", f"--cache-dir={cache_dir}"], "Checking Static Types (Mypy)")
 
     # 3. Clean previous build artifacts
     build_dir = ROOT_DIR / "build"
     dist_dir = ROOT_DIR / "dist"
     if build_dir.exists():
         print(f"[INFO] Removing old build directory: {build_dir}")
-        shutil.rmtree(build_dir, ignore_errors=True)
+        _safe_rmtree(build_dir)
     if dist_dir.exists():
         print(f"[INFO] Removing old dist directory: {dist_dir}")
-        shutil.rmtree(dist_dir, ignore_errors=True)
+        _safe_rmtree(dist_dir)
 
     # 4. Invoke PyInstaller
     spec_file = ROOT_DIR / "eagle.spec"
@@ -64,7 +83,15 @@ def main() -> int:
         return 1
 
     run_cmd(
-        [python_exe, "-m", "PyInstaller", "--clean", "--noconfirm", str(spec_file)],
+        [
+            python_exe,
+            "-m",
+            "PyInstaller",
+            "--clean",
+            "--noconfirm",
+            f"--workpath={Path(tempfile.gettempdir()) / 'eagle_build'}",
+            str(spec_file),
+        ],
         "Building Standalone Windows Executable via PyInstaller",
     )
 

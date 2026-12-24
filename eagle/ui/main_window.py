@@ -1,8 +1,10 @@
 """Main desktop window for EAGLE voice assistant uniting UI widgets, audio visualizer, and event routing."""
 
+import queue
 import threading
+from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (
     QFrame,
@@ -17,10 +19,15 @@ from PySide6.QtWidgets import (
 
 from eagle import __version__
 from eagle.core.config import EagleConfig
-from eagle.core.events import EventBus, SpeechOutputRequestedEvent
+from eagle.core.events import (
+    AIResponseGeneratedEvent,
+    EventBus,
+    SpeechOutputRequestedEvent,
+)
 from eagle.core.logging import get_logger
+from eagle.core.paths import get_default_config_path
 from eagle.services.ai_provider import AIOrchestrator
-from eagle.services.command_router import CommandIntent, CommandRouter
+from eagle.services.command_router import CommandRouter
 from eagle.services.continuous_listener import AssistantState, ContinuousListener
 from eagle.ui.bridge import EventBusQtBridge
 from eagle.ui.conversation import ConversationFeedWidget
@@ -36,6 +43,8 @@ logger = get_logger("ui.main_window")
 class MainWindow(QMainWindow):
     """Primary PySide6 desktop interface for the EAGLE voice assistant."""
 
+    sig_ai_status_updated = Signal(dict)
+
     def __init__(
         self,
         config: EagleConfig,
@@ -43,14 +52,30 @@ class MainWindow(QMainWindow):
         command_router: CommandRouter,
         ai_orchestrator: AIOrchestrator,
         continuous_listener: ContinuousListener,
+        config_path: Path | str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.config = config
+        self.config_path = (
+            Path(config_path).resolve()
+            if config_path
+            else get_default_config_path()
+        )
         self.event_bus = event_bus
         self.command_router = command_router
         self.ai_orchestrator = ai_orchestrator
         self.continuous_listener = continuous_listener
+        self._dedup_lock = threading.Lock()
+        self._pending_ai_dedup: list[str] = []
+
+        # Serialized FIFO queue & single worker thread for GUI text submissions
+        self._ui_command_queue: queue.Queue[str | None] = queue.Queue()
+        self._ui_stop_event = threading.Event()
+        self._ui_worker_thread: threading.Thread | None = None
+        self._ui_worker_lock = threading.Lock()
+        self._is_closing = False
+        self._health_thread: threading.Thread | None = None
 
         # Setup window properties
         self.setWindowTitle(self.config.ui.window_title)
@@ -64,9 +89,11 @@ class MainWindow(QMainWindow):
         # Build UI layout
         self._init_ui()
 
-        # Update initial AI status
-        if hasattr(self.ai_orchestrator, "get_provider_status"):
-            self.status_panel.update_ai_status(self.ai_orchestrator.get_provider_status())
+        # Wire async AI provider health updates safely onto the GUI thread
+        self.sig_ai_status_updated.connect(self.status_panel.update_ai_status)
+
+        # Update initial AI status without blocking GUI startup on network I/O
+        self._refresh_ai_status_async()
 
         # Connect bridge signals to UI slots
         self._wire_bridge_signals()
@@ -217,8 +244,14 @@ class MainWindow(QMainWindow):
         # Speech output requested (assistant verbal response)
         self.bridge.sig_speech_output_requested.connect(self._on_speech_output)
 
+        # AI response generated (direct text response to GUI conversation feed)
+        self.bridge.sig_ai_response.connect(self._on_ai_response)
+
         # Tool execution cards
         self.bridge.sig_tool_completed.connect(self._on_tool_completed)
+
+        # Subsystem errors -> visible feed message
+        self.bridge.sig_error_occurred.connect(self._on_error_occurred)
 
     def _on_state_changed(self, old_state: str, new_state: str, reason: str) -> None:
         self.mic_indicator.set_state(new_state, reason)
@@ -234,9 +267,33 @@ class MainWindow(QMainWindow):
         if text.strip():
             self.feed_widget.add_user_message(text)
 
+    def _on_ai_response(self, text: str) -> None:
+        """Display generated AI response directly in the conversation feed."""
+        clean = text.strip()
+        if clean:
+            with self._dedup_lock:
+                self._pending_ai_dedup.append(clean)
+                if len(self._pending_ai_dedup) > 20:
+                    self._pending_ai_dedup.pop(0)
+            self.feed_widget.add_assistant_message(clean)
+
     def _on_speech_output(self, text: str) -> None:
-        if text.strip():
-            self.feed_widget.add_assistant_message(text)
+        clean = text.strip()
+        if not clean:
+            return
+        # If this exact message was already displayed via _on_ai_response, prevent duplicate bubble
+        with self._dedup_lock:
+            if clean in self._pending_ai_dedup:
+                self._pending_ai_dedup.remove(clean)
+                return
+        self.feed_widget.add_assistant_message(clean)
+
+    def _on_error_occurred(self, message: str, subsystem: str) -> None:
+        """Render subsystem errors visibly in the conversation feed."""
+        clean = message.strip()
+        if clean:
+            prefix = f"[{subsystem}] " if subsystem else ""
+            self.feed_widget.add_assistant_message(f"⚠️ {prefix}{clean}")
 
     def _on_tool_completed(
         self, tool_name: str, success: bool, result: str, duration: float
@@ -248,36 +305,50 @@ class MainWindow(QMainWindow):
             duration=duration,
         )
 
+    def _ensure_ui_worker_started(self) -> None:
+        """Start the single serialized GUI command worker thread if not already running."""
+        with self._ui_worker_lock:
+            if self._ui_worker_thread is not None and self._ui_worker_thread.is_alive():
+                return
+            self._ui_stop_event.clear()
+            self._ui_worker_thread = threading.Thread(
+                target=self._ui_command_worker_loop,
+                daemon=True,
+                name="EAGLE-UICommandProcessor",
+            )
+            self._ui_worker_thread.start()
+
+    def _ui_command_worker_loop(self) -> None:
+        """Process submitted GUI text messages strictly in FIFO order."""
+        while not self._ui_stop_event.is_set():
+            try:
+                text = self._ui_command_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+
+            if text is None or self._ui_stop_event.is_set():
+                self._ui_command_queue.task_done()
+                if text is None:
+                    break
+                continue
+
+            try:
+                self.command_router.handle_message(text, origin="text")
+            except Exception as exc:
+                logger.error("Error processing user text input '%s': %s", text, exc, exc_info=True)
+                err_msg = f"Sorry, an error occurred while processing your message: {exc}"
+                self.event_bus.publish(AIResponseGeneratedEvent(text=err_msg))
+            finally:
+                self._ui_command_queue.task_done()
+
     def _on_user_input(self, text: str) -> None:
         """Handle user text submitted from the bottom input bar."""
-        self.feed_widget.add_user_message(text)
-
-        # Route input in a background thread to prevent UI freezing
-        def process_in_background() -> None:
-            route = self.command_router.route(text)
-            logger.info("Routed text input: %s (Action: %s)", route.intent.value, route.action_name)
-
-            if route.intent == CommandIntent.SYSTEM_CONTROL and route.action_name in (
-                "exit",
-                "quit",
-                "goodbye",
-            ):
-                self.command_router.dispatch(route)
-                return
-
-            if self.ai_orchestrator.is_available() and (
-                route.intent == CommandIntent.CONVERSATION or not route.is_actionable
-            ):
-                self.ai_orchestrator.process_query(text)
-            else:
-                self.command_router.dispatch(route)
-
-        thread = threading.Thread(
-            target=process_in_background,
-            daemon=True,
-            name="EAGLE-UICommandProcessor",
-        )
-        thread.start()
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        self.feed_widget.add_user_message(cleaned)
+        self._ensure_ui_worker_started()
+        self._ui_command_queue.put(cleaned)
 
     def _toggle_listening(self) -> None:
         """Toggle continuous listening state."""
@@ -287,21 +358,103 @@ class MainWindow(QMainWindow):
             self.continuous_listener.start()
 
     def _open_settings_dialog(self) -> None:
-        dialog = SettingsDialog(config=self.config, parent=self)
+        dialog = SettingsDialog(
+            config=self.config,
+            config_path=self.config_path,
+            parent=self,
+        )
         dialog.settings_saved.connect(self._on_settings_saved)
         dialog.exec()
+
+    def _refresh_ai_status_async(self) -> None:
+        """Update AI provider status without blocking the GUI thread on live network checks."""
+        if not hasattr(self.ai_orchestrator, "get_provider_status"):
+            return
+
+        provider_name = self.config.ai.provider.lower().strip()
+        # Fast local path: if cloud provider has no API key, update immediately with zero network I/O
+        try:
+            is_avail = self.ai_orchestrator.is_available()
+        except Exception:
+            is_avail = False
+
+        if not is_avail and provider_name != "ollama":
+            self.status_panel.update_ai_status(
+                {
+                    "provider": self.config.ai.provider,
+                    "model": getattr(
+                        self.ai_orchestrator.provider, "model_name", self.config.ai.model_name
+                    ),
+                    "is_available": False,
+                    "is_healthy": False,
+                    "health_message": f"Missing API key for {self.config.ai.provider}.",
+                    "offline_mode": self.config.ai.offline_mode,
+                }
+            )
+            return
+
+        # Show immediate non-blocking checking label and run health probe on a daemon thread
+        def check_in_background() -> None:
+            if self._is_closing:
+                return
+            try:
+                status = self.ai_orchestrator.get_provider_status()
+            except Exception as exc:
+                status = {
+                    "provider": self.config.ai.provider,
+                    "model": getattr(
+                        self.ai_orchestrator.provider, "model_name", self.config.ai.model_name
+                    ),
+                    "is_available": is_avail,
+                    "is_healthy": False,
+                    "health_message": f"Health check failed: {exc}",
+                    "offline_mode": self.config.ai.offline_mode,
+                }
+            if self._is_closing:
+                return
+            try:
+                self.sig_ai_status_updated.emit(status)
+            except RuntimeError:
+                pass
+
+        thread = threading.Thread(
+            target=check_in_background,
+            daemon=True,
+            name="EAGLE-AIHealthCheck",
+        )
+        self._health_thread = thread
+        thread.start()
 
     def _on_settings_saved(self, updated_config: EagleConfig) -> None:
         self.config = updated_config
         self.status_panel.config = updated_config
-        if hasattr(self.ai_orchestrator, "get_provider_status"):
-            self.status_panel.update_ai_status(self.ai_orchestrator.get_provider_status())
+        if hasattr(self.ai_orchestrator, "reconfigure"):
+            try:
+                self.ai_orchestrator.reconfigure(updated_config)
+            except Exception as exc:
+                logger.error("Failed to reconfigure AIOrchestrator: %s", exc)
+        self._refresh_ai_status_async()
         self.status_panel.refresh_telemetry()
         self.feed_widget.add_assistant_message("⚙️ Settings updated and saved successfully.")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Cleanly stop background services and detach EventBus bridge upon window close."""
         logger.info("Closing EAGLE MainWindow...")
+        self._is_closing = True
+        self._ui_stop_event.set()
+        self._ui_command_queue.put(None)
+        with self._ui_worker_lock:
+            worker = self._ui_worker_thread
+        if worker and worker.is_alive():
+            worker.join(timeout=1.0)
+        if self._health_thread and self._health_thread.is_alive():
+            self._health_thread.join(timeout=0.5)
+        if hasattr(self.status_panel, "_telemetry_timer"):
+            self.status_panel._telemetry_timer.stop()
+        if hasattr(self.mic_indicator, "_pulse_timer"):
+            self.mic_indicator._pulse_timer.stop()
+        if self.visualizer_widget and hasattr(self.visualizer_widget, "_timer"):
+            self.visualizer_widget._timer.stop()
         if self.continuous_listener:
             self.continuous_listener.stop()
         if self.bridge:

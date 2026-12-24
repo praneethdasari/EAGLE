@@ -12,13 +12,14 @@
 
 ## 📖 Overview
 
-**EAGLE** is a desktop voice assistant designed for practical local productivity and computer interaction. It pairs responsive local voice processing with configurable AI reasoning and safe desktop automation.
+**EAGLE** is an online-first, provider-independent AI desktop assistant with local voice processing and Windows automation, designed for future optional offline AI operation. It pairs responsive local voice processing with configurable cloud AI reasoning (OpenAI, Groq) and safe desktop automation.
 
 ### Key Highlights
 - **Original Identity**: Bespoke dark eagle-themed desktop interface built with PySide6.
-- **Local-First Voice**: Designed for low-latency offline speech recognition (Whisper) and responsive text-to-speech.
-- **Safety by Design**: Sandboxed tool system with strict allowlists, path traversal protection, and mandatory confirmation for destructive operations.
-- **Pluggable Intelligence**: Decoupled AI provider interface supporting both local models (Ollama) and cloud APIs (OpenAI, Anthropic, Gemini, Groq).
+- **Online-First Intelligence**: Provider-independent AI architecture with OpenAI (`gpt-4o-mini`) as primary reference cloud provider, alongside Groq and future Gemini integrations.
+- **Local-First Voice**: Designed for low-latency local speech recognition (Faster-Whisper with Silero VAD) and responsive Windows SAPI5 text-to-speech.
+- **Safety by Design**: Sandboxed tool system with strict allowlists, path traversal protection, secret redaction, and mandatory confirmation for destructive operations.
+- **Pluggable Architecture**: Common AI provider interface supporting cloud providers (OpenAI, Groq) and future optional offline operation via local Ollama models.
 - **Text & Voice Dual Mode**: Seamless text-input fallback when audio hardware is unavailable or silent operation is preferred.
 
 ---

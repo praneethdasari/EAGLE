@@ -149,3 +149,17 @@ uff, 	kinter).
 - [x] **C.4** Path Precedence Hierarchy: CLI `--config` > `EAGLE_CONFIG_PATH` env var > portable mode `./config.json` > standard `%APPDATA%\EAGLE\config.json`.
 - [x] **C.5** Single-Instance Lock Isolation: verified `SingleInstanceManager` (`%APPDATA%\EAGLE\eagle.lock`) remains isolated, protected, and valid throughout full configuration recovery.
 - [x] **C.6** 182/182 automated tests passing with 0 Ruff errors and 0 Mypy errors across 33 source files.
+
+---
+
+## Controlled Transition: Online-First Provider-Independent Architecture
+- [x] **O.1** Architecture Priority Shift: Changed default development and runtime priority from offline-first to online-first. Default configuration sets `AIConfig.provider = "openai"` and `AIConfig.model_name = "gpt-4o-mini"`.
+- [x] **O.2** Provider-Independent Abstraction: Common interface (`BaseAIProvider`, `OpenAICompatibleProvider`, `OllamaProvider`, `MockAIProvider`) supporting OpenAI, Groq, and future cloud providers.
+- [x] **O.3** Active Provider Health Checks: Implemented `check_health()` on all providers validating connectivity and authentication against `/v1/models` without burning generation tokens.
+- [x] **O.4** In-Memory Dynamic Reconfiguration: Implemented `AIOrchestrator.reconfigure(new_config)` allowing instantaneous switching between providers and model names from GUI Settings without restarting the application.
+- [x] **O.5** Zero Silent Fallback Policy: Production code never silently falls back to Mock AI or switches providers behind user's back; clear diagnostic feedback is provided when credentials or network are absent.
+- [x] **O.6** Settings UI Enhancements: Provider selector (OpenAI, Groq, Ollama), dynamic model defaults, password-masked API key field with show/hide toggle, and a live "Test Connection" button with color-coded feedback.
+- [x] **O.7** Status Panel Enhancements: Real-time status display indicating Online (`• Online`), Missing API Key (`No API Key`), or Unavailable (`Unavailable`) states with color coding.
+- [x] **O.8** Error Recovery & Non-blocking State Machine: Guaranteed that network or provider errors never leave the assistant permanently stuck in `ERROR` or `PROCESSING_COMMAND` state.
+- [x] **O.9** Local Functionality Preservation: Faster-Whisper local STT with Silero VAD, Windows SAPI5 TTS, continuous listening with 5-second follow-up window, and local desktop automation (volume, brightness, application launching, folder opening) remain fully functional without internet access.
+- [x] **O.10** Verification Baseline: 190/190 automated tests passing (100%), 0 Ruff errors, 0 Mypy errors across 55 source files, verified standalone PyInstaller executable `dist/EAGLE/EAGLE.exe` (SHA-256: `2cfd78a89895321f63e81b4624a8cf241b6acc62951dfc88251a77bbb398c3fd`).

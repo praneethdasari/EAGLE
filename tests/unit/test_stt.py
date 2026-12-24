@@ -1,5 +1,8 @@
 """Unit tests for eagle.services.stt."""
 
+from typing import Any
+from unittest.mock import MagicMock
+
 import pytest
 from pytest_mock import MockerFixture
 
@@ -9,6 +12,7 @@ from eagle.services.stt import (
     FasterWhisperSTT,
     MockSTTEngine,
     TranscriptionResult,
+    _is_silero_vad_error,
     create_stt_engine,
 )
 
@@ -76,3 +80,61 @@ def test_faster_whisper_import_failure(mocker: MockerFixture) -> None:
     with pytest.raises(TranscriptionError) as exc_info:
         engine._ensure_loaded()
     assert "faster-whisper is not installed" in str(exc_info.value)
+
+
+def test_is_silero_vad_error_detection() -> None:
+    """Verify _is_silero_vad_error identifies Silero VAD asset failures accurately."""
+    err1 = RuntimeError("[ONNXRuntimeError] : 3 : NO_SUCHFILE : Load model from silero_vad_v6.onnx failed")
+    assert _is_silero_vad_error(err1) is True
+
+    err2 = FileNotFoundError("silero_vad model file not found")
+    assert _is_silero_vad_error(err2) is True
+
+    err3 = ValueError("Unrelated error in audio processing")
+    assert _is_silero_vad_error(err3) is False
+
+
+def test_faster_whisper_vad_fallback_on_silero_error() -> None:
+    """Verify FasterWhisperSTT falls back to vad_filter=False on Silero VAD asset failure."""
+    engine = FasterWhisperSTT(model_size="tiny")
+    mock_model = MagicMock()
+
+    class FakeSegment:
+        text = "Hello world from fallback"
+
+    class FakeInfo:
+        language = "en"
+        avg_logprob = -0.1
+        duration = 2.0
+
+    call_count = 0
+
+    def mock_transcribe(*args: Any, **kwargs: Any) -> tuple[list[FakeSegment], FakeInfo]:
+        nonlocal call_count
+        call_count += 1
+        if kwargs.get("vad_filter") is True:
+            raise RuntimeError(
+                "[ONNXRuntimeError] : 3 : NO_SUCHFILE : Load model from silero_vad_v6.onnx failed"
+            )
+        return [FakeSegment()], FakeInfo()
+
+    mock_model.transcribe.side_effect = mock_transcribe
+    engine._model = mock_model
+
+    result = engine.transcribe(b"dummy_pcm_wav_audio")
+    assert result.text == "Hello world from fallback"
+    assert result.confidence == -0.1
+    assert call_count == 2  # 1st call failed with vad_filter=True, 2nd succeeded with vad_filter=False
+
+
+def test_faster_whisper_does_not_fallback_on_unrelated_error() -> None:
+    """Verify FasterWhisperSTT does not fallback on unrelated errors."""
+    engine = FasterWhisperSTT(model_size="tiny")
+    mock_model = MagicMock()
+    mock_model.transcribe.side_effect = ValueError("Invalid buffer shape")
+    engine._model = mock_model
+
+    with pytest.raises(TranscriptionError) as exc_info:
+        engine.transcribe(b"dummy_pcm_wav_audio")
+    assert "Invalid buffer shape" in str(exc_info.value)
+    assert mock_model.transcribe.call_count == 1

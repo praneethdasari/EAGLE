@@ -4,6 +4,8 @@ import json
 import os
 import re
 import shutil
+import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +31,7 @@ from eagle.core.exceptions import (
     OfflinePolicyViolationError,
     RateLimitExceededError,
 )
-from eagle.core.logging import get_logger
+from eagle.core.logging import RedactingFilter, get_logger
 from eagle.tools.registry import ToolRegistry
 
 logger = get_logger("services.ai")
@@ -42,6 +44,7 @@ class ToolCall:
     id: str
     tool_name: str
     arguments: dict[str, Any]
+    parse_error: str | None = None
 
 
 @dataclass
@@ -114,6 +117,16 @@ class BaseAIProvider(ABC):
         """Return True if the provider is configured and ready to handle requests."""
         pass
 
+    @abstractmethod
+    def check_health(self) -> tuple[bool, str]:
+        """Perform a connection test / health check against the provider endpoint.
+
+        Returns:
+            (True, status_message) if operational and credentials valid.
+            (False, error_message) if unreachable, unauthenticated, or failing.
+        """
+        pass
+
 
 class MockAIProvider(BaseAIProvider):
     """Deterministic, offline AI provider for unit testing, CI, and local operation."""
@@ -129,6 +142,14 @@ class MockAIProvider(BaseAIProvider):
 
     def is_available(self) -> bool:
         return True
+
+    def check_health(self) -> tuple[bool, str]:
+        """Simulate health check for unit testing."""
+        if self.simulate_error == "auth":
+            return False, "Simulated invalid or missing API key."
+        if self.simulate_error in ("timeout", "unavailable"):
+            return False, "Simulated connection failure."
+        return True, "Mock AI provider is operational (testing mode)."
 
     def generate_response(
         self,
@@ -318,7 +339,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
         "groq": {
             "base_url": "https://api.groq.com/openai/v1",
             "env_var": "GROQ_API_KEY",
-            "default_model": "llama-3.3-70b-versatile",
+            "default_model": "openai/gpt-oss-20b",
         },
         "ollama": {
             "base_url": "http://localhost:11434/v1",
@@ -329,7 +350,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
 
     def __init__(self, config: AIConfig | None = None) -> None:
         self.config = config or AIConfig()
-        provider_key = self.config.provider.lower()
+        provider_key = self.config.provider.lower().strip()
 
         defaults = self.PROVIDER_DEFAULTS.get(
             provider_key,
@@ -342,20 +363,66 @@ class OpenAICompatibleProvider(BaseAIProvider):
 
         self.base_url = (self.config.base_url or defaults["base_url"]).rstrip("/")
         self.env_var = defaults["env_var"]
-        self.model_name = self.config.model_name or defaults["default_model"]
+        raw_model = (self.config.model_name or "").strip()
+        if provider_key == "groq" and (not raw_model or raw_model == "gpt-4o-mini"):
+            self.model_name = defaults["default_model"]
+        else:
+            self.model_name = raw_model or defaults["default_model"]
         self.timeout = self.config.timeout_seconds
+        self.max_retries = max(0, int(getattr(self.config, "max_retries", 2)))
+        self.retry_backoff_seconds = 0.5
         self.api_key = self._resolve_api_key()
 
+    @staticmethod
+    def _parse_tool_arguments(raw_args: Any) -> tuple[dict[str, Any], str | None]:
+        """Safely parse tool-call arguments into a dict without silently dropping errors."""
+        if raw_args is None or raw_args == "":
+            return {}, None
+        if isinstance(raw_args, dict):
+            return raw_args, None
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args)
+            except Exception as exc:
+                return {}, f"Malformed JSON arguments: {exc}"
+            if not isinstance(parsed, dict):
+                return {}, f"Tool arguments must be a JSON object, got {type(parsed).__name__}."
+            return parsed, None
+        return {}, f"Unsupported tool arguments type: {type(raw_args).__name__}."
+
+    @staticmethod
+    def _get_retry_delay(response: Any | None, attempt: int, base_delay: float) -> float:
+        """Compute bounded exponential backoff delay, honoring numeric Retry-After headers."""
+        if response is not None:
+            headers = getattr(response, "headers", None)
+            if isinstance(headers, dict):
+                retry_after = headers.get("Retry-After") or headers.get("retry-after")
+                if isinstance(retry_after, str):
+                    try:
+                        return max(0.0, min(5.0, float(retry_after.strip())))
+                    except ValueError:
+                        pass
+        return float(min(5.0, base_delay * (2**attempt)))
+
     def _resolve_api_key(self) -> str | None:
-        """Resolve API key from explicit config or environment variables."""
+        """Resolve API key from secure credential storage, explicit config, or environment variables."""
+        # 1. Secure Windows Credential Manager / DPAPI
+        from eagle.core.credentials import get_credential
+
+        cred = get_credential(self.config.provider)
+        if cred and cred.strip():
+            return cred.strip()
+
+        # 2. In-memory config override (runtime / test fixtures)
         if self.config.api_key and self.config.api_key.strip():
             return self.config.api_key.strip()
 
+        # 3. Provider-specific environment variable (e.g. OPENAI_API_KEY, GROQ_API_KEY)
         key = os.environ.get(self.env_var)
         if key and key.strip():
             return key.strip()
 
-        # Check generic AI_API_KEY as fallback
+        # 4. Generic AI_API_KEY environment variable fallback
         generic_key = os.environ.get("AI_API_KEY")
         if generic_key and generic_key.strip():
             return generic_key.strip()
@@ -368,6 +435,73 @@ class OpenAICompatibleProvider(BaseAIProvider):
         if self.config.provider.lower() == "ollama":
             return True
         return bool(self.api_key)
+
+    def check_health(self) -> tuple[bool, str]:
+        """Verify API connectivity and authentication credentials against the provider endpoint."""
+        if self.config.offline_mode and self.config.provider.lower() in (
+            "openai",
+            "groq",
+            "gemini",
+            "anthropic",
+        ):
+            return False, f"Strict offline mode is active: Cloud AI requests to '{self.config.provider}' are blocked."
+
+        if not self.api_key and self.config.provider.lower() != "ollama":
+            return False, f"Missing API key for {self.config.provider}. Set {self.env_var} or configure in Settings."
+
+        endpoint = f"{self.base_url}/models"
+        headers: dict[str, str] = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        try:
+            resp = requests.get(endpoint, headers=headers, timeout=min(self.timeout, 5.0))
+            if resp.status_code == 200:
+                try:
+                    payload = resp.json()
+                    models_data = payload.get("data", []) if isinstance(payload, dict) else []
+                    model_ids = [
+                        str(m.get("id", ""))
+                        for m in models_data
+                        if isinstance(m, dict) and m.get("id")
+                    ]
+                    if model_ids and self.model_name not in model_ids:
+                        sample = ", ".join(model_ids[:3])
+                        return (
+                            False,
+                            f"Connected to {self.config.provider.capitalize()}, but model "
+                            f"'{self.model_name}' was not found. Available examples: {sample}.",
+                        )
+                except Exception:
+                    pass
+                return True, f"Connected to {self.config.provider.capitalize()} ({self.model_name})."
+            if resp.status_code == 401:
+                return (
+                    False,
+                    f"Authentication failed (HTTP 401): Invalid API key for {self.config.provider}.",
+                )
+            if resp.status_code == 403:
+                return (
+                    False,
+                    f"Access denied (HTTP 403): API key lacks permission for {self.config.provider}.",
+                )
+            if resp.status_code == 404:
+                return (
+                    False,
+                    f"Endpoint or model not found (HTTP 404) at '{self.base_url}'. Check Base URL.",
+                )
+            if resp.status_code == 429:
+                return (
+                    False,
+                    f"Rate limit or quota exceeded (HTTP 429) for {self.config.provider}.",
+                )
+            return False, f"Provider returned HTTP error {resp.status_code}."
+        except requests.exceptions.Timeout:
+            return False, f"Connection timed out contacting {self.config.provider} at '{self.base_url}'."
+        except requests.exceptions.ConnectionError:
+            return False, f"Cannot connect to {self.config.provider} endpoint at '{self.base_url}'. Check your internet connection."
+        except Exception as exc:
+            return False, f"Health check failed: {RedactingFilter.redact(str(exc))}"
 
     def generate_response(
         self,
@@ -418,44 +552,97 @@ class OpenAICompatibleProvider(BaseAIProvider):
             "Dispatching request to AI endpoint: %s (model: %s)", endpoint, self.model_name
         )
 
-        try:
-            response = requests.post(
-                endpoint,
-                json=payload,
-                headers=headers,
-                timeout=self.timeout,
-            )
-        except requests.exceptions.Timeout as exc:
-            logger.error("AI provider timeout after %ss: %s", self.timeout, exc)
-            raise NetworkTimeoutError(
-                f"AI provider request timed out after {self.timeout} seconds.",
-                details={"endpoint": endpoint, "timeout": self.timeout},
-            ) from exc
-        except requests.exceptions.ConnectionError as exc:
-            logger.error("AI provider connection error: %s", exc)
-            raise ModelUnavailableError(
-                f"Cannot connect to AI provider endpoint '{self.base_url}'. Verify your network or local server.",
-                details={"endpoint": endpoint},
-            ) from exc
-        except Exception as exc:
-            logger.error("Unexpected error contacting AI provider: %s", exc)
-            raise AIProviderError(f"Failed to communicate with AI provider: {exc}") from exc
+        transient_statuses = {429, 500, 502, 503, 504}
+        response: Any = None
+        last_exc: Exception | None = None
+
+        for attempt in range(self.max_retries + 1):
+            last_exc = None
+            try:
+                response = requests.post(
+                    endpoint,
+                    json=payload,
+                    headers=headers,
+                    timeout=self.timeout,
+                )
+            except requests.exceptions.Timeout as exc:
+                last_exc = NetworkTimeoutError(
+                    f"AI provider request timed out after {self.timeout} seconds.",
+                    details={"endpoint": endpoint, "timeout": self.timeout},
+                )
+                last_exc.__cause__ = exc
+                logger.warning(
+                    "AI provider timeout (attempt %d/%d) after %ss",
+                    attempt + 1,
+                    self.max_retries + 1,
+                    self.timeout,
+                )
+                if attempt < self.max_retries:
+                    time.sleep(self._get_retry_delay(None, attempt, self.retry_backoff_seconds))
+                    continue
+                raise last_exc from exc
+            except requests.exceptions.ConnectionError as exc:
+                last_exc = ModelUnavailableError(
+                    f"Cannot connect to AI provider endpoint '{self.base_url}'. Verify your network or local server.",
+                    details={"endpoint": endpoint},
+                )
+                last_exc.__cause__ = exc
+                logger.warning(
+                    "AI provider connection error (attempt %d/%d): %s",
+                    attempt + 1,
+                    self.max_retries + 1,
+                    RedactingFilter.redact(str(exc)),
+                )
+                if attempt < self.max_retries:
+                    time.sleep(self._get_retry_delay(None, attempt, self.retry_backoff_seconds))
+                    continue
+                raise last_exc from exc
+            except Exception as exc:
+                safe_err = RedactingFilter.redact(str(exc))
+                logger.error("Unexpected error contacting AI provider: %s", safe_err)
+                raise AIProviderError(f"Failed to communicate with AI provider: {safe_err}") from exc
+
+            if response.status_code in transient_statuses and attempt < self.max_retries:
+                delay = self._get_retry_delay(response, attempt, self.retry_backoff_seconds)
+                logger.warning(
+                    "Transient HTTP %d from '%s' (attempt %d/%d); retrying in %.2fs",
+                    response.status_code,
+                    self.config.provider,
+                    attempt + 1,
+                    self.max_retries + 1,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            break
+
+        safe_body = RedactingFilter.redact(str(getattr(response, "text", "")))
 
         # Handle HTTP error statuses
         if response.status_code == 401:
             raise AuthenticationError(
                 f"Authentication failed (HTTP 401) for provider '{self.config.provider}'. Check {self.env_var}.",
-                details={"status_code": 401, "response": response.text},
+                details={"status_code": 401, "response": safe_body},
+            )
+        if response.status_code == 403:
+            raise AuthenticationError(
+                f"Access denied (HTTP 403) for provider '{self.config.provider}'. Check key permissions for {self.env_var}.",
+                details={"status_code": 403, "response": safe_body},
+            )
+        if response.status_code == 404:
+            raise ModelUnavailableError(
+                f"Model '{self.model_name}' or endpoint was not found (HTTP 404) for provider '{self.config.provider}'.",
+                details={"status_code": 404, "model": self.model_name, "response": safe_body},
             )
         if response.status_code == 429:
             raise RateLimitExceededError(
                 f"Rate limit or quota exceeded (HTTP 429) for provider '{self.config.provider}'.",
-                details={"status_code": 429, "response": response.text},
+                details={"status_code": 429, "response": safe_body},
             )
         if response.status_code != 200:
             raise AIProviderError(
-                f"AI provider returned HTTP error {response.status_code}: {response.text}",
-                details={"status_code": response.status_code, "response": response.text},
+                f"AI provider returned HTTP error {response.status_code}: {safe_body}",
+                details={"status_code": response.status_code, "response": safe_body},
             )
 
         # Parse JSON response
@@ -464,7 +651,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
         except Exception as exc:
             raise InvalidResponseError(
                 f"AI provider returned malformed non-JSON payload: {exc}",
-                details={"raw_text": response.text},
+                details={"raw_text": safe_body},
             ) from exc
 
         choices = data.get("choices")
@@ -481,29 +668,32 @@ class OpenAICompatibleProvider(BaseAIProvider):
 
         # Parse tool calls if present
         raw_tool_calls = message.get("tool_calls", [])
+        if raw_tool_calls is None:
+            raw_tool_calls = []
+        if not isinstance(raw_tool_calls, list):
+            raise InvalidResponseError(
+                "AI provider response field 'tool_calls' must be a list.",
+                details={"tool_calls_type": type(raw_tool_calls).__name__},
+            )
+
         parsed_tool_calls: list[ToolCall] = []
-
         for tc in raw_tool_calls:
-            tc_id = tc.get("id", f"call_{len(parsed_tool_calls)}")
+            if not isinstance(tc, dict):
+                continue
+            tc_id = str(tc.get("id") or f"call_{len(parsed_tool_calls)}")
             func_data = tc.get("function", {})
-            func_name = func_data.get("name", "")
+            if not isinstance(func_data, dict):
+                func_data = {}
+            func_name = str(func_data.get("name") or "").strip()
             raw_args = func_data.get("arguments", "{}")
-
-            if isinstance(raw_args, str):
-                try:
-                    args_dict = json.loads(raw_args)
-                except Exception:
-                    args_dict = {"raw_arguments": raw_args}
-            elif isinstance(raw_args, dict):
-                args_dict = raw_args
-            else:
-                args_dict = {}
+            args_dict, parse_err = self._parse_tool_arguments(raw_args)
 
             parsed_tool_calls.append(
                 ToolCall(
                     id=tc_id,
                     tool_name=func_name,
                     arguments=args_dict,
+                    parse_error=parse_err,
                 )
             )
 
@@ -522,7 +712,14 @@ class OllamaProvider(OpenAICompatibleProvider):
     DEFAULT_MODEL = "qwen2.5:3b"
 
     def __init__(self, config: AIConfig | None = None) -> None:
-        super().__init__(config=config)
+        # Ensure provider identity is always 'ollama' before credential resolution in super().__init__
+        if config is None:
+            ollama_cfg = AIConfig(provider="ollama")
+        elif config.provider.lower().strip() != "ollama":
+            ollama_cfg = config.model_copy(update={"provider": "ollama"})
+        else:
+            ollama_cfg = config
+        super().__init__(config=ollama_cfg)
         raw_url = self.config.base_url or self.DEFAULT_BASE_URL
         # Normalize base URL (strip trailing slash and /v1 if present)
         clean_url = raw_url.rstrip("/")
@@ -555,7 +752,13 @@ class OllamaProvider(OpenAICompatibleProvider):
             standard_paths.append(Path(local_appdata) / "Programs" / "Ollama" / "ollama.exe")
         standard_paths.append(Path(r"E:\Ollama\ollama.exe"))
 
-        return any(p.is_file() for p in standard_paths)
+        for p in standard_paths:
+            try:
+                if p.is_file():
+                    return True
+            except OSError:
+                continue
+        return False
 
     def is_server_running(self) -> bool:
         """Check whether the local Ollama server is responding to HTTP requests."""
@@ -742,25 +945,30 @@ class OllamaProvider(OpenAICompatibleProvider):
         finish_reason = choice.get("finish_reason", "stop")
 
         raw_tool_calls = message.get("tool_calls", [])
+        if raw_tool_calls is None:
+            raw_tool_calls = []
         parsed_tool_calls: list[ToolCall] = []
 
-        for tc in raw_tool_calls:
-            tc_id = tc.get("id", f"call_ollama_{len(parsed_tool_calls)}")
-            func_data = tc.get("function", {})
-            func_name = func_data.get("name", "")
-            raw_args = func_data.get("arguments", "{}")
+        if isinstance(raw_tool_calls, list):
+            for tc in raw_tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or f"call_ollama_{len(parsed_tool_calls)}")
+                func_data = tc.get("function", {})
+                if not isinstance(func_data, dict):
+                    func_data = {}
+                func_name = str(func_data.get("name") or "").strip()
+                raw_args = func_data.get("arguments", "{}")
+                args_dict, parse_err = self._parse_tool_arguments(raw_args)
 
-            if isinstance(raw_args, str):
-                try:
-                    args_dict = json.loads(raw_args)
-                except Exception:
-                    args_dict = {"raw_arguments": raw_args}
-            elif isinstance(raw_args, dict):
-                args_dict = raw_args
-            else:
-                args_dict = {}
-
-            parsed_tool_calls.append(ToolCall(id=tc_id, tool_name=func_name, arguments=args_dict))
+                parsed_tool_calls.append(
+                    ToolCall(
+                        id=tc_id,
+                        tool_name=func_name,
+                        arguments=args_dict,
+                        parse_error=parse_err,
+                    )
+                )
 
         # Fallback: Extract inline tool calls from message content if native tool_calls is empty
         if not parsed_tool_calls and content and tools:
@@ -807,53 +1015,63 @@ class OllamaProvider(OpenAICompatibleProvider):
 
 
 class ConversationManager:
-    """Maintains conversational context, enforces turn budgets, and manages message formatting."""
+    """Maintains thread-safe conversational context, enforces turn budgets, and formats messages."""
 
     def __init__(self, system_prompt: str, max_turns: int = 20) -> None:
         self.system_prompt = system_prompt
         self.max_turns = max_turns
+        self._lock = threading.RLock()
         self.messages: list[ChatMessage] = [ChatMessage(role="system", content=self.system_prompt)]
 
     def add_user_message(self, content: str) -> None:
-        self.messages.append(ChatMessage(role="user", content=content))
-        self._prune_history()
+        with self._lock:
+            self.messages.append(ChatMessage(role="user", content=content))
+            self._prune_history()
 
     def add_assistant_message(
         self,
         content: str | None,
         tool_calls: list[ToolCall] | None = None,
     ) -> None:
-        self.messages.append(
-            ChatMessage(role="assistant", content=content, tool_calls=tool_calls or [])
-        )
-        self._prune_history()
+        with self._lock:
+            self.messages.append(
+                ChatMessage(role="assistant", content=content, tool_calls=tool_calls or [])
+            )
+            self._prune_history()
 
     def add_tool_result(self, tool_call_id: str, tool_name: str, result: str) -> None:
-        self.messages.append(
-            ChatMessage(
-                role="tool",
-                content=result,
-                tool_call_id=tool_call_id,
-                name=tool_name,
+        with self._lock:
+            self.messages.append(
+                ChatMessage(
+                    role="tool",
+                    content=result,
+                    tool_call_id=tool_call_id,
+                    name=tool_name,
+                )
             )
-        )
 
     def get_messages(self) -> list[ChatMessage]:
-        return list(self.messages)
+        with self._lock:
+            return list(self.messages)
 
     def clear(self) -> None:
         """Reset conversation context back to initial system prompt."""
-        self.messages = [ChatMessage(role="system", content=self.system_prompt)]
+        with self._lock:
+            self.messages = [ChatMessage(role="system", content=self.system_prompt)]
 
     def _prune_history(self) -> None:
-        """Keep context within budget, preserving system prompt at index 0."""
+        """Keep context within budget, preserving system prompt and avoiding orphaned tool turns."""
         # Each conversational turn has roughly a user message + assistant message.
         # Max message count = 1 (system) + max_turns * 2.
         max_messages = 1 + (self.max_turns * 2)
         if len(self.messages) > max_messages:
             # Retain system prompt at [0], slice the excess from the oldest turns
             excess = len(self.messages) - max_messages
-            self.messages = [self.messages[0]] + self.messages[1 + excess :]
+            trimmed = self.messages[1 + excess :]
+            # Drop leading orphaned tool-result messages so providers never receive invalid sequences
+            while trimmed and trimmed[0].role == "tool":
+                trimmed.pop(0)
+            self.messages = [self.messages[0]] + trimmed
 
 
 def get_ai_provider(config: EagleConfig | None = None) -> BaseAIProvider:
@@ -871,17 +1089,20 @@ def get_ai_provider(config: EagleConfig | None = None) -> BaseAIProvider:
     if provider_name == "mock":
         return MockAIProvider(config=cfg.ai)
 
-    if provider_name in ("ollama", "auto"):
+    if provider_name in ("openai", "auto", "openai_compatible"):
+        return OpenAICompatibleProvider(config=cfg.ai)
+
+    if provider_name == "groq":
+        return OpenAICompatibleProvider(config=cfg.ai)
+
+    if provider_name == "ollama":
         ollama = OllamaProvider(config=cfg.ai)
         ollama.discover_active_model()
         return ollama
 
-    if provider_name in ("openai", "groq", "openai_compatible"):
-        return OpenAICompatibleProvider(config=cfg.ai)
-
     raise ConfigurationError(
         f"Unsupported or unrecognized AI provider '{provider_name}'. "
-        "Valid options: 'ollama', 'auto', 'openai', 'groq', 'mock' (test only)."
+        "Valid options: 'openai', 'groq', 'ollama', 'auto', 'mock' (test only)."
     )
 
 
@@ -904,43 +1125,69 @@ class AIOrchestrator:
             max_turns=self.config.ai.max_conversation_turns,
         )
 
+    def reconfigure(self, new_config: EagleConfig) -> None:
+        """Update active configuration and re-initialize AI provider safely."""
+        self.config = new_config
+        new_provider = get_ai_provider(new_config)
+        self.provider = new_provider
+        self.conversation = ConversationManager(
+            system_prompt=self.config.ai.system_prompt,
+            max_turns=self.config.ai.max_conversation_turns,
+        )
+        logger.info(
+            "AIOrchestrator reconfigured: provider=%s, model=%s, offline_mode=%s",
+            self.config.ai.provider,
+            self.config.ai.model_name,
+            self.config.ai.offline_mode,
+        )
+
     def is_available(self) -> bool:
         """Return True if the underlying AI provider is configured and available."""
+        if isinstance(self.provider, OpenAICompatibleProvider) and not self.provider.api_key:
+            refreshed_key = self.provider._resolve_api_key()
+            if refreshed_key:
+                self.provider.api_key = refreshed_key
         return self.provider.is_available()
+
+    def check_health(self) -> tuple[bool, str]:
+        """Delegate health check to the active provider."""
+        return self.provider.check_health()
 
     def get_provider_status(self) -> dict[str, Any]:
         """Return diagnostic status of the active AI reasoning provider."""
         provider_name = self.config.ai.provider
-        model_name = self.config.ai.model_name
+        model_name = getattr(self.provider, "model_name", self.config.ai.model_name)
         is_avail = self.provider.is_available()
+        try:
+            healthy, health_msg = self.provider.check_health()
+        except Exception as exc:
+            healthy, health_msg = False, f"Health check failed: {exc}"
 
-        if isinstance(self.provider, OllamaProvider):
-            healthy, msg = self.provider.check_health()
-            return {
-                "provider": "ollama",
-                "model": self.provider.model_name,
-                "is_available": is_avail,
-                "is_healthy": healthy,
-                "health_message": msg,
-                "offline_mode": self.config.ai.offline_mode,
-                "base_url": self.provider.base_url,
-                "available_models": self.provider.get_available_models() if is_avail else [],
-            }
-
-        health_msg = "Operational" if is_avail else "Missing API credentials"
-        return {
+        status: dict[str, Any] = {
             "provider": provider_name,
             "model": model_name,
             "is_available": is_avail,
-            "is_healthy": is_avail,
+            "is_healthy": healthy,
             "health_message": health_msg,
             "offline_mode": self.config.ai.offline_mode,
             "base_url": getattr(self.provider, "base_url", None),
             "available_models": [],
         }
 
-    def process_query(self, user_query: str) -> str:
+        if isinstance(self.provider, OllamaProvider) and is_avail:
+            try:
+                status["available_models"] = self.provider.get_available_models()
+            except Exception:
+                status["available_models"] = []
+
+        return status
+
+    def process_query(self, user_query: str, origin: str = "text") -> str:
         """Process a natural language user query through reasoning and structured tool calling.
+
+        Args:
+            user_query: The natural language query or command from the user.
+            origin: The origin of the input ("text", "voice", "system").
 
         Returns:
             The final text response from the assistant.
@@ -949,7 +1196,7 @@ class AIOrchestrator:
         if not trimmed:
             return ""
 
-        logger.info("AIOrchestrator processing query: '%s'", trimmed)
+        logger.info("AIOrchestrator processing query (origin=%s): '%s'", origin, trimmed)
         self.conversation.add_user_message(trimmed)
 
         # Retrieve registered tool specs from ToolRegistry
@@ -969,14 +1216,20 @@ class AIOrchestrator:
 
                 # Case 1: Final conversational response (no tool calls)
                 if not response.tool_calls:
-                    final_text = response.content or ""
+                    final_text = (response.content or "").strip()
+                    if not final_text:
+                        final_text = (
+                            "I processed your request, but received an empty response from the AI provider."
+                        )
                     self.conversation.add_assistant_message(final_text)
 
                     if self.event_bus:
                         self.event_bus.publish(
                             AIResponseGeneratedEvent(text=final_text, tool_calls=[])
                         )
-                        self.event_bus.publish(SpeechOutputRequestedEvent(text=final_text))
+                        self.event_bus.publish(
+                            SpeechOutputRequestedEvent(text=final_text, origin=origin)
+                        )
 
                     return final_text
 
@@ -994,11 +1247,42 @@ class AIOrchestrator:
                     tc_id = tool_call.id
                     name = tool_call.tool_name
                     args = tool_call.arguments
+                    parse_err = getattr(tool_call, "parse_error", None)
 
-                    # Notify event bus before execution
+                    # Handle malformed tool call name or JSON arguments before touching ToolRegistry
+                    if not name:
+                        error_msg = "Tool Error: Model returned a tool call without a tool name."
+                        logger.warning(error_msg)
+                        self.conversation.add_tool_result(tc_id, "unknown_tool", error_msg)
+                        if self.event_bus:
+                            self.event_bus.publish(
+                                ToolExecutionCompletedEvent(
+                                    tool_name="unknown_tool", success=False, error=error_msg
+                                )
+                            )
+                        continue
+
+                    if parse_err:
+                        error_msg = f"Invalid Tool Arguments for '{name}': {parse_err}"
+                        logger.warning(error_msg)
+                        self.conversation.add_tool_result(tc_id, name, error_msg)
+                        if self.event_bus:
+                            self.event_bus.publish(
+                                ToolExecutionCompletedEvent(
+                                    tool_name=name, success=False, error=error_msg
+                                )
+                            )
+                        continue
+
+                    # Notify event bus before execution (orchestrator executes the tool itself)
                     if self.event_bus:
                         self.event_bus.publish(
-                            ToolExecutionRequestedEvent(tool_name=name, arguments=args)
+                            ToolExecutionRequestedEvent(
+                                tool_name=name,
+                                arguments=args,
+                                origin=origin,
+                                notify_only=True,
+                            )
                         )
 
                     # 1. Enforce ToolRegistry allowlist
@@ -1049,19 +1333,36 @@ class AIOrchestrator:
             fallback_text = (
                 "I completed the requested actions, but the conversation limit was reached."
             )
+            self.conversation.add_assistant_message(fallback_text)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=fallback_text))
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=fallback_text))
+                self.event_bus.publish(
+                    SpeechOutputRequestedEvent(text=fallback_text, origin=origin)
+                )
             return fallback_text
+
+        except OfflinePolicyViolationError as offline_err:
+            msg = (
+                f"EAGLE Offline Mode Policy: {offline_err.message} "
+                "Disable Strict Offline Mode in Settings (⚙️) or select a local provider."
+            )
+            logger.warning(msg)
+            self.conversation.add_assistant_message(msg)
+            if self.event_bus:
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
+            return msg
 
         except AuthenticationError as auth_err:
             msg = (
                 f"EAGLE AI Authentication Error: {auth_err.message} "
-                "Please configure a valid API key in your environment or config.json."
+                "Please configure a valid API key in Settings (⚙️) or environment variables."
             )
             logger.warning(msg)
+            self.conversation.add_assistant_message(msg)
             if self.event_bus:
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg))
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
             return msg
 
         except (NetworkTimeoutError, ModelUnavailableError) as net_err:
@@ -1070,27 +1371,35 @@ class AIOrchestrator:
                 "Supported direct commands (e.g. open notepad, list files, system info) remain available."
             )
             logger.warning(msg)
+            self.conversation.add_assistant_message(msg)
             if self.event_bus:
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg))
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
             return msg
 
         except RateLimitExceededError:
             msg = "EAGLE AI rate limit reached. Please wait a moment before trying again."
             logger.warning(msg)
+            self.conversation.add_assistant_message(msg)
             if self.event_bus:
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg))
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
             return msg
 
         except InvalidResponseError as inv_err:
             msg = f"EAGLE received an invalid response from the AI provider: {inv_err.message}"
             logger.error(msg)
+            self.conversation.add_assistant_message(msg)
             if self.event_bus:
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg))
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
             return msg
 
         except Exception as exc:
             msg = f"An unexpected error occurred during AI processing: {exc}"
             logger.error(msg, exc_info=True)
+            self.conversation.add_assistant_message(msg)
             if self.event_bus:
-                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg))
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
             return msg

@@ -87,6 +87,17 @@ class MockSTTEngine(BaseSTTEngine):
         return self._call_count
 
 
+def _is_silero_vad_error(exc: Exception) -> bool:
+    """Detect if an exception is specifically caused by missing or unreadable Silero VAD assets."""
+    exc_str = str(exc).lower()
+    return (
+        "silero_vad" in exc_str
+        or "silero" in exc_str
+        or ("onnxruntimeerror" in exc_str and "no_suchfile" in exc_str)
+        or type(exc).__name__ == "NoSuchFile"
+    )
+
+
 class FasterWhisperSTT(BaseSTTEngine):
     """Local Speech-to-Text engine using faster-whisper (CTranslate2)."""
 
@@ -192,10 +203,7 @@ class FasterWhisperSTT(BaseSTTEngine):
         if not audio_bytes:
             return TranscriptionResult(text="", confidence=0.0)
 
-        try:
-            # If audio_bytes is WAV, decode PCM frames directly into float32 numpy array
-            # to bypass container demuxing overhead.
-            audio_input: Any
+        def _prepare_audio() -> Any:
             try:
                 with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
                     if (
@@ -204,22 +212,41 @@ class FasterWhisperSTT(BaseSTTEngine):
                         and wf.getframerate() == 16000
                     ):
                         frames = wf.readframes(wf.getnframes())
-                        audio_input = (
+                        return (
                             np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
                         )
                     else:
-                        audio_input = io.BytesIO(audio_bytes)
+                        return io.BytesIO(audio_bytes)
             except Exception:
-                audio_input = io.BytesIO(audio_bytes)
+                return io.BytesIO(audio_bytes)
 
-            segments, info = self._model.transcribe(
-                audio_input,
-                beam_size=5,
-                language="en",
-                vad_filter=True,
-            )
+        try:
+            try:
+                audio_input = _prepare_audio()
+                segments, info = self._model.transcribe(
+                    audio_input,
+                    beam_size=5,
+                    language="en",
+                    vad_filter=True,
+                )
+                text_chunks = [segment.text.strip() for segment in segments]
+            except Exception as vad_exc:
+                if _is_silero_vad_error(vad_exc):
+                    logger.warning(
+                        "Silero VAD asset unavailable (%s). Falling back to transcription with vad_filter=False.",
+                        vad_exc,
+                    )
+                    audio_input_fallback = _prepare_audio()
+                    segments, info = self._model.transcribe(
+                        audio_input_fallback,
+                        beam_size=5,
+                        language="en",
+                        vad_filter=False,
+                    )
+                    text_chunks = [segment.text.strip() for segment in segments]
+                else:
+                    raise
 
-            text_chunks = [segment.text.strip() for segment in segments]
             full_text = " ".join(text_chunks).strip()
             confidence = float(info.avg_logprob) if hasattr(info, "avg_logprob") else 1.0
 

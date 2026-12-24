@@ -1,5 +1,6 @@
 """Settings and preferences dialog for EAGLE configuration management."""
 
+from enum import Enum
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -24,6 +25,28 @@ from PySide6.QtWidgets import (
 )
 
 from eagle.core.config import EagleConfig, save_config
+from eagle.core.credentials import (
+    CredentialVerificationError,
+    delete_credential,
+    get_credential,
+    has_credential,
+    store_credential,
+)
+from eagle.core.logging import get_logger
+from eagle.core.paths import get_default_config_path
+from eagle.ui.theme import PALETTE
+
+logger = get_logger("ui.settings")
+
+
+class CredentialState(Enum):
+    """Explicit lifecycle states for provider credentials."""
+
+    UNCHANGED = "unchanged"
+    NEW_KEY_ENTERED = "new_key_entered"
+    REPLACEMENT_PENDING = "replacement_pending"
+    DELETE_PENDING = "delete_pending"
+    NO_EXISTING_KEY = "no_existing_key"
 
 
 class SettingsDialog(QDialog):
@@ -40,6 +63,21 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.config = config
         self.config_path = config_path
+
+        # Credential management tracking (per-provider state machine)
+        self._cred_states: dict[str, CredentialState] = {}
+        self._staged_keys: dict[str, str] = {}
+        self._original_keys: dict[str, str | None] = {}
+        for p in ("openai", "groq", "ollama"):
+            key = get_credential(p)
+            if not key and p == self.config.ai.provider.lower() and self.config.ai.api_key:
+                key = self.config.ai.api_key
+            self._original_keys[p] = key
+            if key:
+                self._cred_states[p] = CredentialState.UNCHANGED
+            else:
+                self._cred_states[p] = CredentialState.NO_EXISTING_KEY
+
         self.setWindowTitle("EAGLE — Settings & Preferences")
         self.resize(680, 560)
         self.setModal(True)
@@ -71,6 +109,11 @@ class SettingsDialog(QDialog):
         btn_layout.addWidget(self._save_btn)
 
         layout.addLayout(btn_layout)
+
+    @property
+    def _staged_deletions(self) -> set[str]:
+        """Backwards-compatible view of providers with pending deletion."""
+        return {p for p, s in self._cred_states.items() if s == CredentialState.DELETE_PENDING}
 
     def _init_voice_tab(self) -> None:
         tab = QWidget()
@@ -170,42 +213,145 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(14)
 
-        ai_group = QGroupBox("AI Reasoning & Model Configuration")
+        ai_group = QGroupBox("AI Reasoning & Cloud Intelligence")
         ai_layout = QFormLayout(ai_group)
         ai_layout.setSpacing(10)
 
+        # Provider dropdown
         self._ai_provider = QComboBox()
-        self._ai_provider.addItems(["ollama", "openai", "groq", "mock"])
-        idx = self._ai_provider.findText(self.config.ai.provider)
+        self._ai_provider.addItems(["openai", "groq", "ollama"])
+        idx = self._ai_provider.findText(self.config.ai.provider.lower())
         if idx >= 0:
             self._ai_provider.setCurrentIndex(idx)
+        else:
+            self._ai_provider.setCurrentIndex(0)
         ai_layout.addRow("AI Provider:", self._ai_provider)
 
+        # Model name input
         self._ai_model = QLineEdit(self.config.ai.model_name)
+        self._ai_model.setPlaceholderText("gpt-4o-mini, openai/gpt-oss-20b, qwen/qwen3.8-27b, etc.")
         ai_layout.addRow("Model Name:", self._ai_model)
 
-        self._ai_base_url = QLineEdit(self.config.ai.base_url or "")
+        # Base URL input
+        init_base_url = self.config.ai.base_url or (
+            "https://api.openai.com/v1"
+            if self.config.ai.provider.lower() == "openai"
+            else (
+                "https://api.groq.com/openai/v1"
+                if self.config.ai.provider.lower() == "groq"
+                else "http://localhost:11434/v1"
+            )
+        )
+        self._ai_base_url = QLineEdit(init_base_url)
         self._ai_base_url.setPlaceholderText(
-            "http://localhost:11434 (for Ollama) or https://api.openai.com/v1"
+            "https://api.openai.com/v1, https://api.groq.com/openai/v1, or http://localhost:11434/v1"
         )
         ai_layout.addRow("Base URL:", self._ai_base_url)
 
+        # API Key container with Show/Hide toggle, Delete button, and Credential Status
+        key_container = QWidget()
+        key_container_layout = QVBoxLayout(key_container)
+        key_container_layout.setContentsMargins(0, 0, 0, 0)
+        key_container_layout.setSpacing(4)
+
+        key_row = QWidget()
+        key_layout = QHBoxLayout(key_row)
+        key_layout.setContentsMargins(0, 0, 0, 0)
+        key_layout.setSpacing(6)
+
+        self._ai_key = QLineEdit()
+        self._ai_key.setEchoMode(QLineEdit.EchoMode.Password)
+        key_layout.addWidget(self._ai_key, stretch=1)
+
+        self._key_toggle_btn = QPushButton("👁️ Show")
+        self._key_toggle_btn.setFixedWidth(75)
+
+        def _toggle_key_visibility() -> None:
+            if self._ai_key.echoMode() == QLineEdit.EchoMode.Password:
+                self._ai_key.setEchoMode(QLineEdit.EchoMode.Normal)
+                self._key_toggle_btn.setText("🔒 Hide")
+            else:
+                self._ai_key.setEchoMode(QLineEdit.EchoMode.Password)
+                self._key_toggle_btn.setText("👁️ Show")
+
+        self._key_toggle_btn.clicked.connect(_toggle_key_visibility)
+        key_layout.addWidget(self._key_toggle_btn)
+
+        self._key_delete_btn = QPushButton("🗑️ Delete API Key")
+        self._key_delete_btn.setObjectName("DestructiveButton")
+        self._key_delete_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {PALETTE.BG_CARD}; color: {PALETTE.ACCENT_RED}; border: 1px solid {PALETTE.BORDER_DEFAULT}; border-radius: 4px; padding: 4px 8px; font-size: 11px; }} "
+            f"QPushButton:hover {{ background-color: #2D1414; border-color: {PALETTE.ACCENT_RED}; }} "
+            f"QPushButton:disabled {{ color: {PALETTE.TEXT_MUTED}; border-color: transparent; }}"
+        )
+        self._key_delete_btn.clicked.connect(self._on_delete_key_clicked)
+        key_layout.addWidget(self._key_delete_btn)
+        key_container_layout.addWidget(key_row)
+
+        self._cred_status_label = QLabel("No API Key")
+        self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #8892B0;")
+        key_container_layout.addWidget(self._cred_status_label)
+
+        ai_layout.addRow("API Key:", key_container)
+
+        self._ai_key.textEdited.connect(self._on_key_text_edited)
+
         def _on_provider_changed(provider: str) -> None:
-            if provider.lower() == "ollama":
-                if not self._ai_base_url.text().strip():
-                    self._ai_base_url.setText("http://localhost:11434")
+            p_lower = provider.lower()
+            if p_lower == "openai":
+                self._ai_base_url.setText("https://api.openai.com/v1")
+                self._ai_base_url.setPlaceholderText("https://api.openai.com/v1")
+                if not self._ai_model.text().strip() or self._ai_model.text().strip() in (
+                    "qwen2.5:3b",
+                    "llama3.2",
+                    "llama-3.3-70b-versatile",
+                    "openai/gpt-oss-20b",
+                    "mock-model",
+                ):
+                    self._ai_model.setText("gpt-4o-mini")
+                self._ai_offline_mode.setChecked(False)
+            elif p_lower == "groq":
+                self._ai_base_url.setText("https://api.groq.com/openai/v1")
+                self._ai_base_url.setPlaceholderText("https://api.groq.com/openai/v1")
                 if not self._ai_model.text().strip() or self._ai_model.text().strip() in (
                     "gpt-4o-mini",
+                    "qwen2.5:3b",
+                    "llama3.2",
+                    "llama-3.3-70b-versatile",
+                    "mock-model",
+                ):
+                    self._ai_model.setText("openai/gpt-oss-20b")
+                self._ai_offline_mode.setChecked(False)
+            elif p_lower == "ollama":
+                self._ai_base_url.setText("http://localhost:11434/v1")
+                self._ai_base_url.setPlaceholderText("http://localhost:11434/v1")
+                if not self._ai_model.text().strip() or self._ai_model.text().strip() in (
+                    "gpt-4o-mini",
+                    "llama-3.3-70b-versatile",
+                    "openai/gpt-oss-20b",
                     "mock-model",
                 ):
                     self._ai_model.setText("qwen2.5:3b")
 
-        self._ai_provider.currentTextChanged.connect(_on_provider_changed)
+            self._update_credential_ui(p_lower)
 
-        self._ai_key = QLineEdit(self.config.ai.api_key or "")
-        self._ai_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self._ai_key.setPlaceholderText("sk-... (optional for local Ollama models)")
-        ai_layout.addRow("API Key:", self._ai_key)
+        self._ai_provider.currentTextChanged.connect(_on_provider_changed)
+        self._update_credential_ui(self.config.ai.provider)
+
+        # Connection test button and feedback label
+        test_container = QWidget()
+        test_layout = QHBoxLayout(test_container)
+        test_layout.setContentsMargins(0, 0, 0, 0)
+        test_layout.setSpacing(10)
+
+        self._test_conn_btn = QPushButton("🔌 Test Connection")
+        self._test_conn_btn.clicked.connect(self._test_ai_connection)
+        test_layout.addWidget(self._test_conn_btn)
+
+        self._conn_status_label = QLabel("Not tested")
+        self._conn_status_label.setStyleSheet("font-size: 11px; color: #8892B0;")
+        test_layout.addWidget(self._conn_status_label, stretch=1)
+        ai_layout.addRow("Connection:", test_container)
 
         self._ai_offline_mode = QCheckBox("Strict Offline Mode (prohibit all external cloud calls)")
         self._ai_offline_mode.setChecked(self.config.ai.offline_mode)
@@ -225,6 +371,158 @@ class SettingsDialog(QDialog):
         layout.addStretch()
 
         self._tabs.addTab(tab, "🧠 AI Reasoning")
+
+    def _update_credential_ui(self, provider: str) -> None:
+        """Update the credential UI elements based on the selected provider and state machine."""
+        p = provider.lower().strip()
+        if p == "ollama":
+            self._ai_key.clear()
+            self._ai_key.setPlaceholderText("Optional for local Ollama")
+            self._cred_status_label.setText("Local (No key required)")
+            self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #8892B0;")
+            self._key_delete_btn.setEnabled(False)
+            return
+
+        state = self._cred_states.get(p, CredentialState.NO_EXISTING_KEY)
+
+        if state == CredentialState.DELETE_PENDING:
+            self._ai_key.clear()
+            self._ai_key.setPlaceholderText(f"Enter {p.capitalize()} API key...")
+            self._cred_status_label.setText("🗑️ Key deleted")
+            self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #E06C75;")
+            self._key_delete_btn.setEnabled(False)
+        elif state == CredentialState.REPLACEMENT_PENDING:
+            staged = self._staged_keys.get(p, "")
+            self._ai_key.setText(staged)
+            self._ai_key.setPlaceholderText(f"Enter {p.capitalize()} API key...")
+            self._cred_status_label.setText("✏️ Key replacement pending (Key updated)")
+            self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #61AFEF;")
+            self._key_delete_btn.setEnabled(True)
+        elif state == CredentialState.NEW_KEY_ENTERED:
+            staged = self._staged_keys.get(p, "")
+            self._ai_key.setText(staged)
+            self._ai_key.setPlaceholderText(f"Enter {p.capitalize()} API key...")
+            self._cred_status_label.setText("✏️ Key updated (new key entered)")
+            self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #61AFEF;")
+            self._key_delete_btn.setEnabled(True)
+        elif state == CredentialState.UNCHANGED:
+            # Preserved existing credential; keep secret out of the UI
+            self._ai_key.clear()
+            self._ai_key.setPlaceholderText("•••••••• (saved — enter new key to replace)")
+            self._cred_status_label.setText("🔒 Key saved")
+            self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #98C379;")
+            self._key_delete_btn.setEnabled(True)
+        else:  # NO_EXISTING_KEY
+            self._ai_key.clear()
+            self._ai_key.setPlaceholderText(f"Enter {p.capitalize()} API key...")
+            self._cred_status_label.setText("⚠️ No API Key")
+            self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #E5C07B;")
+            self._key_delete_btn.setEnabled(False)
+
+    def _on_key_text_edited(self, text: str) -> None:
+        """Handle user typing in the API key field."""
+        p = self._ai_provider.currentText().lower().strip()
+        if p == "ollama":
+            return
+        cleaned = text.strip()
+        if cleaned:
+            self._staged_keys[p] = cleaned
+            if self._original_keys.get(p):
+                self._cred_states[p] = CredentialState.REPLACEMENT_PENDING
+                self._cred_status_label.setText("✏️ Key replacement pending (Key updated)")
+            else:
+                self._cred_states[p] = CredentialState.NEW_KEY_ENTERED
+                self._cred_status_label.setText("✏️ Key updated (new key entered)")
+            self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #61AFEF;")
+            self._key_delete_btn.setEnabled(True)
+        else:
+            self._staged_keys.pop(p, None)
+            # RULE 2: If the API key field is empty and the user has NOT clicked Delete API Key:
+            # PRESERVE THE EXISTING CREDENTIAL.
+            if self._cred_states.get(p) == CredentialState.DELETE_PENDING:
+                self._cred_status_label.setText("🗑️ Key deleted")
+                self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #E06C75;")
+                self._key_delete_btn.setEnabled(False)
+            elif self._original_keys.get(p):
+                self._cred_states[p] = CredentialState.UNCHANGED
+                self._cred_status_label.setText("🔒 Key saved")
+                self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #98C379;")
+                self._key_delete_btn.setEnabled(True)
+            else:
+                self._cred_states[p] = CredentialState.NO_EXISTING_KEY
+                self._cred_status_label.setText("⚠️ No API Key")
+                self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #E5C07B;")
+                self._key_delete_btn.setEnabled(False)
+
+    def _on_delete_key_clicked(self) -> None:
+        """Handle deletion of the API key for the currently selected provider."""
+        provider = self._ai_provider.currentText().strip()
+        p = provider.lower()
+        if p == "ollama":
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Delete API Key",
+            f"Are you sure you want to delete the saved API key for {provider}?\n\n"
+            "This will remove the credential from Windows Credential Manager when settings are saved.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            # RULE 3: Only an explicit, confirmed Delete API Key action may set DELETE_PENDING.
+            self._cred_states[p] = CredentialState.DELETE_PENDING
+            self._staged_keys.pop(p, None)
+            self._ai_key.clear()
+            self._ai_key.setPlaceholderText(f"Enter {provider} API key...")
+            self._cred_status_label.setText("🗑️ Key deleted")
+            self._cred_status_label.setStyleSheet("font-size: 11px; font-weight: bold; color: #E06C75;")
+            self._key_delete_btn.setEnabled(False)
+        # RULE 4: If user clicks Cancel: preserve existing credential, do not modify state
+
+    def _test_ai_connection(self) -> None:
+        """Perform a live health check on the currently configured AI provider."""
+        from eagle.core.config import AIConfig, EagleConfig
+        from eagle.services.ai_provider import get_ai_provider
+
+        provider_name = self._ai_provider.currentText().strip().lower()
+        model_name = self._ai_model.text().strip() or "gpt-4o-mini"
+        base_url = self._ai_base_url.text().strip() or None
+        offline = self._ai_offline_mode.isChecked()
+
+        api_key: str | None = self._ai_key.text().strip()
+        if not api_key:
+            state = self._cred_states.get(provider_name, CredentialState.NO_EXISTING_KEY)
+            if state in (CredentialState.NEW_KEY_ENTERED, CredentialState.REPLACEMENT_PENDING):
+                api_key = self._staged_keys.get(provider_name)
+            elif state != CredentialState.DELETE_PENDING:
+                api_key = self._original_keys.get(provider_name) or get_credential(provider_name)
+
+        self._conn_status_label.setText("Testing connection...")
+        self._conn_status_label.setStyleSheet("font-size: 11px; color: #E5C07B;")
+
+        temp_cfg = EagleConfig(
+            ai=AIConfig(
+                provider=provider_name,
+                model_name=model_name,
+                base_url=base_url,
+                api_key=api_key or None,
+                offline_mode=offline,
+            )
+        )
+
+        try:
+            prov = get_ai_provider(temp_cfg)
+            healthy, msg = prov.check_health()
+            if healthy:
+                self._conn_status_label.setText(f"✅ {msg}")
+                self._conn_status_label.setStyleSheet("font-size: 11px; color: #98C379;")
+            else:
+                self._conn_status_label.setText(f"❌ {msg}")
+                self._conn_status_label.setStyleSheet("font-size: 11px; color: #E06C75;")
+        except Exception as exc:
+            self._conn_status_label.setText(f"❌ Error: {exc}")
+            self._conn_status_label.setStyleSheet("font-size: 11px; color: #E06C75;")
 
     def _init_security_tab(self) -> None:
         tab = QWidget()
@@ -306,15 +604,110 @@ class SettingsDialog(QDialog):
         )
 
         # Update AI settings
-        self.config.ai.provider = self._ai_provider.currentText()
-        self.config.ai.model_name = self._ai_model.text().strip() or "mock-model"
-        base_url = self._ai_base_url.text().strip()
-        self.config.ai.base_url = base_url if base_url else None
-        api_key = self._ai_key.text().strip()
-        self.config.ai.api_key = api_key if api_key else None
+        provider = self._ai_provider.currentText().strip().lower()
+        self.config.ai.provider = provider
+        default_model = (
+            "gpt-4o-mini"
+            if provider == "openai"
+            else ("openai/gpt-oss-20b" if provider == "groq" else "qwen2.5:3b")
+        )
+        self.config.ai.model_name = self._ai_model.text().strip() or default_model
+
+        default_base_url = (
+            "https://api.openai.com/v1"
+            if provider == "openai"
+            else (
+                "https://api.groq.com/openai/v1"
+                if provider == "groq"
+                else "http://localhost:11434/v1"
+            )
+        )
+        base_url = self._ai_base_url.text().strip() or default_base_url
+        self.config.ai.base_url = base_url
+
+        # Check if the active provider field has newly typed text
+        active_key = self._ai_key.text().strip()
+        if active_key:
+            self._staged_keys[provider] = active_key
+            if self._original_keys.get(provider):
+                self._cred_states[provider] = CredentialState.REPLACEMENT_PENDING
+            else:
+                self._cred_states[provider] = CredentialState.NEW_KEY_ENTERED
+
+        # Execute safe credential state machine with verification across all providers
+        save_errors: list[str] = []
+
+        for p in ("openai", "groq", "ollama"):
+            state = self._cred_states.get(p, CredentialState.NO_EXISTING_KEY)
+
+            # RULE 1: If user enters a new API key or replacement, save and verify
+            if state in (CredentialState.NEW_KEY_ENTERED, CredentialState.REPLACEMENT_PENDING):
+                new_key = self._staged_keys.get(p, "").strip()
+                if new_key:
+                    try:
+                        store_credential(p, new_key)
+                        # Verify read-back (RULE 9 & RULE 10)
+                        verified = get_credential(p)
+                        import hmac
+
+                        if verified is None or not (
+                            hmac.compare_digest(verified, new_key)
+                            or hmac.compare_digest(verified.rstrip("\x00"), new_key.rstrip("\x00"))
+                            or hmac.compare_digest(verified.strip(), new_key.strip())
+                        ):
+                            raise CredentialVerificationError(
+                                f"Read-back verification failed for provider '{p}': saved key does not match entered key."
+                            )
+                        self._original_keys[p] = new_key
+                        self._cred_states[p] = CredentialState.UNCHANGED
+                        self._staged_keys.pop(p, None)
+                        logger.info("Successfully stored and verified credential for '%s'", p)
+                    except Exception as exc:
+                        logger.error("Failed to store credential for '%s': %s", p, exc)
+                        save_errors.append(f"Failed to save {p.upper()} API key: {exc}")
+
+            # RULE 3: Only an explicit, confirmed Delete API Key action may set DELETE_PENDING
+            elif state == CredentialState.DELETE_PENDING:
+                try:
+                    delete_credential(p)
+                    if has_credential(p):
+                        raise CredentialVerificationError(
+                            f"Deletion verification failed for '{p}': credential still present in store."
+                        )
+                    self._original_keys[p] = None
+                    self._cred_states[p] = CredentialState.NO_EXISTING_KEY
+                    logger.info("Successfully deleted and verified removal for '%s'", p)
+                except Exception as exc:
+                    logger.error("Failed to delete credential for '%s': %s", p, exc)
+                    save_errors.append(f"Failed to delete {p.upper()} API key: {exc}")
+
+            # RULE 2: If UNCHANGED or NO_EXISTING_KEY: PRESERVE EXISTING CREDENTIAL.
+            # Do NOT call delete_credential()!
+            elif state in (CredentialState.UNCHANGED, CredentialState.NO_EXISTING_KEY):
+                pass
+
+        if save_errors:
+            err_msg = "\n".join(save_errors)
+            QMessageBox.critical(
+                self,
+                "Credential Save Failed",
+                f"Could not save or verify credentials:\n\n{err_msg}\n\n"
+                "Your previous credentials were preserved.",
+            )
+            self._update_credential_ui(provider)
+            return
+
+        # Ensure plain text key is never stored in config
+        self.config.ai.api_key = None
+
         self.config.ai.max_conversation_turns = self._ai_max_turns.value()
         self.config.ai.max_tool_iterations = self._ai_max_tools.value()
-        self.config.ai.offline_mode = self._ai_offline_mode.isChecked()
+
+        # Cloud AI providers strictly require network access; disable offline mode
+        if provider in ("openai", "groq"):
+            self.config.ai.offline_mode = False
+        else:
+            self.config.ai.offline_mode = self._ai_offline_mode.isChecked()
 
         # Update Security settings
         dirs: list[str] = [self._dirs_list.item(i).text() for i in range(self._dirs_list.count())]
@@ -325,10 +718,19 @@ class SettingsDialog(QDialog):
         self.config.ui.show_visualizer = self._ui_visualizer.isChecked()
         self.config.ui.start_minimized = self._ui_minimized.isChecked()
 
-        # Persist to disk
+        # Persist to disk atomically
+        target_path = self.config_path or get_default_config_path()
         try:
-            save_config(self.config, config_path=self.config_path)
+            save_config(self.config, config_path=target_path)
+            logger.info(
+                "Successfully persisted configuration to '%s' (provider: %s, model: %s, offline_mode: %s)",
+                target_path,
+                self.config.ai.provider,
+                self.config.ai.model_name,
+                self.config.ai.offline_mode,
+            )
         except Exception as exc:
+            logger.error("Could not persist configuration to disk at '%s': %s", target_path, exc)
             QMessageBox.warning(
                 self,
                 "Save Failed",

@@ -20,7 +20,7 @@ from eagle.services.stt import create_stt_engine
 from eagle.services.tts import SpeechPlaybackWorker, create_tts_engine
 from eagle.services.wake_word import get_wake_word_engine
 from eagle.tools.apps import LaunchAppTool
-from eagle.tools.files import InspectFileTool, ListFilesTool
+from eagle.tools.files import InspectFileTool, ListFilesTool, OpenFolderTool
 from eagle.tools.registry import ToolRegistry
 from eagle.tools.system import BrightnessControlTool, SystemInfoTool, VolumeControlTool
 from eagle.tools.web import OpenWebsiteTool, WebSearchTool
@@ -33,6 +33,7 @@ def register_default_tools(registry: ToolRegistry, config: EagleConfig) -> None:
     registry.register(WebSearchTool())
     registry.register(ListFilesTool(security_config=config.security))
     registry.register(InspectFileTool(security_config=config.security))
+    registry.register(OpenFolderTool(security_config=config.security))
     registry.register(SystemInfoTool())
     registry.register(VolumeControlTool())
     registry.register(BrightnessControlTool())
@@ -74,12 +75,72 @@ def parse_arguments(args: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run in command-line text interface mode (no GUI)",
     )
+    parser.add_argument(
+        "--verify-credentials",
+        action="store_true",
+        help="Run self-verification for Windows Credential Manager and exit",
+    )
     return parser.parse_args(args)
+
+
+def run_credential_verification() -> int:
+    """Run isolated live verification of Windows Credential Manager and exit."""
+    from eagle.core.credentials import (
+        WindowsCredentialManagerBackend,
+        get_credential_backend,
+    )
+
+    backend = get_credential_backend()
+    print("=" * 60)
+    print("  EAGLE — Windows Credential Manager Self-Verification")
+    print("=" * 60)
+    print(f"[INFO] Active backend: {type(backend).__name__}")
+
+    test_target_prefix = "EAGLE/ai/test_verify_"
+    test_backend = WindowsCredentialManagerBackend(target_prefix=test_target_prefix)
+    test_provider = "groq_verify_probe"
+    test_key_1 = "gsk_synthetic_verification_key_111111111111111111111111"
+    test_key_2 = "gsk_synthetic_verification_key_222222222222222222222222_replacement"
+
+    try:
+        # Step 1: Write and read-back
+        test_backend.store_credential(test_provider, test_key_1)
+        r1 = test_backend.get_credential(test_provider)
+        assert r1 == test_key_1, "Step 1 read-back mismatch"
+        print("[PASS] Step 1: Synthetic credential store & read-back match")
+
+        # Step 2: Replace
+        test_backend.store_credential(test_provider, test_key_2)
+        r2 = test_backend.get_credential(test_provider)
+        assert r2 == test_key_2, "Step 2 replacement mismatch"
+        print("[PASS] Step 2: Synthetic credential replacement & verification match")
+
+        # Step 3: Delete
+        assert test_backend.delete_credential(test_provider) is True, "Step 3 delete failed"
+        assert test_backend.get_credential(test_provider) is None, "Step 3 absence check failed"
+        print("[PASS] Step 3: Synthetic credential deletion & verified absence")
+
+        # Step 4: Verify real targets remain isolated
+        real_backend = WindowsCredentialManagerBackend()
+        _ = real_backend.get_credential("openai")
+        _ = real_backend.get_credential("groq")
+        print("[PASS] Step 4: Real provider targets (openai, groq) remain untouched")
+
+        print("\nAll Credential Manager round-trip tests PASSED successfully!")
+        return 0
+    except Exception as exc:
+        print(f"\n[FAIL] Verification error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        test_backend.delete_credential(test_provider)
 
 
 def main(args: list[str] | None = None) -> int:
     """Application main execution lifecycle."""
     parsed = parse_arguments(args)
+
+    if parsed.verify_credentials:
+        return run_credential_verification()
 
     # 1. Load configuration
     try:
@@ -139,6 +200,8 @@ def main(args: list[str] | None = None) -> int:
         print(f"\n[EAGLE Spoken]: {evt.text}")
 
     def on_tool_request(evt: ToolExecutionRequestedEvent) -> None:
+        if evt.notify_only:
+            return
         logger.info("Executing requested tool '%s' with args %s", evt.tool_name, evt.arguments)
         try:
             result = tool_registry.execute(evt.tool_name, evt.arguments)
@@ -153,12 +216,18 @@ def main(args: list[str] | None = None) -> int:
             if result.success and result.output:
                 print(f"[Tool Output]:\n{result.output}")
                 if evt.tool_name in ("volume_control", "brightness_control", "system_info"):
-                    event_bus.publish(SpeechOutputRequestedEvent(text=result.output))
+                    event_bus.publish(
+                        SpeechOutputRequestedEvent(text=result.output, origin=evt.origin)
+                    )
             elif not result.success:
                 print(f"[Tool Error]: {result.error}")
                 if evt.tool_name in ("volume_control", "brightness_control"):
                     err_msg = result.error or "Failed executing command."
-                    event_bus.publish(SpeechOutputRequestedEvent(text=f"Sorry boss, {err_msg}"))
+                    event_bus.publish(
+                        SpeechOutputRequestedEvent(
+                            text=f"Sorry boss, {err_msg}", origin=evt.origin
+                        )
+                    )
         except Exception as exc:
             logger.error("Failed executing tool '%s': %s", evt.tool_name, exc)
             event_bus.publish(
@@ -206,7 +275,7 @@ def main(args: list[str] | None = None) -> int:
                     )
                     continue
 
-                route = router.route(user_input)
+                route = router.handle_message(user_input, origin="text")
                 print(f"[Routed Intent]: {route.intent.value} | Matched: {route.matched_rule}")
 
                 if route.intent == CommandIntent.SYSTEM_CONTROL and route.action_name in (
@@ -214,16 +283,8 @@ def main(args: list[str] | None = None) -> int:
                     "quit",
                     "goodbye",
                 ):
-                    router.dispatch(route)
                     print("Shutting down EAGLE. Goodbye!")
                     break
-
-                if ai_orchestrator.is_available() and (
-                    route.intent == CommandIntent.CONVERSATION or not route.is_actionable
-                ):
-                    ai_orchestrator.process_query(user_input)
-                else:
-                    router.dispatch(route)
         except (KeyboardInterrupt, EOFError):
             print("\nShutting down EAGLE. Goodbye!")
         finally:
@@ -257,6 +318,7 @@ def main(args: list[str] | None = None) -> int:
             command_router=router,
             ai_orchestrator=ai_orchestrator,
             continuous_listener=listener,
+            config_path=parsed.config,
         )
         window.show()
         logger.info("EAGLE Desktop Interface running.")

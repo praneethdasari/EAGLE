@@ -492,12 +492,13 @@ def test_ai_orchestrator_graceful_error_handling() -> None:
 
 def test_get_ai_provider_factory() -> None:
     """Verify factory returns appropriate provider implementation and rejects unrecognized providers."""
-    # Default is now Ollama (never silent mock)
+    # Default is now OpenAI in the online-first architecture (never silent mock)
     p_default = get_ai_provider(EagleConfig())
-    assert isinstance(p_default, OllamaProvider)
+    assert isinstance(p_default, OpenAICompatibleProvider)
+    assert p_default.model_name == "gpt-4o-mini"
 
     p_auto = get_ai_provider(EagleConfig(ai=AIConfig(provider="auto")))
-    assert isinstance(p_auto, OllamaProvider)
+    assert isinstance(p_auto, OpenAICompatibleProvider)
 
     p_mock = get_ai_provider(EagleConfig(ai=AIConfig(provider="mock")))
     assert isinstance(p_mock, MockAIProvider)
@@ -515,6 +516,72 @@ def test_get_ai_provider_factory() -> None:
     with pytest.raises(ConfigurationError) as exc_info:
         get_ai_provider(EagleConfig(ai=AIConfig(provider="unknown_fake_provider")))
     assert "Unsupported or unrecognized AI provider" in str(exc_info.value)
+
+
+def test_openai_provider_health_check(mocker: MockerFixture) -> None:
+    """Verify OpenAICompatibleProvider.check_health reports accurate connectivity and auth diagnostics."""
+    # 1. Missing API key
+    cfg_no_key = AIConfig(provider="openai", api_key=None)
+    prov_no_key = OpenAICompatibleProvider(cfg_no_key)
+    prov_no_key.api_key = None
+    healthy, msg = prov_no_key.check_health()
+    assert healthy is False
+    assert "Missing API key" in msg
+
+    # 2. Successful HTTP 200 health check
+    mock_resp_200 = MagicMock(status_code=200)
+    mocker.patch("requests.get", return_value=mock_resp_200)
+    cfg_with_key = AIConfig(provider="openai", api_key="sk-test-health-key")
+    prov_ok = OpenAICompatibleProvider(cfg_with_key)
+    healthy, msg = prov_ok.check_health()
+    assert healthy is True
+    assert "Connected to Openai" in msg
+
+    # 3. HTTP 401 Unauthorized
+    mock_resp_401 = MagicMock(status_code=401)
+    mocker.patch("requests.get", return_value=mock_resp_401)
+    healthy, msg = prov_ok.check_health()
+    assert healthy is False
+    assert "Authentication failed (HTTP 401)" in msg
+
+    # 4. HTTP 429 Rate Limit
+    mock_resp_429 = MagicMock(status_code=429)
+    mocker.patch("requests.get", return_value=mock_resp_429)
+    healthy, msg = prov_ok.check_health()
+    assert healthy is False
+    assert "Rate limit or quota exceeded" in msg
+
+    # 5. Connection Error
+    mocker.patch("requests.get", side_effect=requests.exceptions.ConnectionError("DNS failure"))
+    healthy, msg = prov_ok.check_health()
+    assert healthy is False
+    assert "Cannot connect to openai endpoint" in msg
+
+
+def test_ai_orchestrator_reconfigure() -> None:
+    """Verify AIOrchestrator reconfigures active provider and conversation context cleanly."""
+    cfg1 = EagleConfig(ai=AIConfig(provider="mock", model_name="model-1"))
+    orchestrator = AIOrchestrator(config=cfg1)
+    assert isinstance(orchestrator.provider, MockAIProvider)
+
+    # Reconfigure with Groq provider
+    cfg2 = EagleConfig(ai=AIConfig(provider="groq", model_name="llama-3.3-70b-versatile"))
+    orchestrator.reconfigure(cfg2)
+    assert isinstance(orchestrator.provider, OpenAICompatibleProvider)
+    assert orchestrator.provider.model_name == "llama-3.3-70b-versatile"
+
+    # Verify get_provider_status reflects new provider
+    status = orchestrator.get_provider_status()
+    assert status["provider"] == "groq"
+    assert status["model"] == "llama-3.3-70b-versatile"
+    assert status["offline_mode"] is False
+
+
+def test_masked_api_key_property() -> None:
+    """Verify AIConfig.masked_api_key prevents exposing raw credentials."""
+    assert AIConfig(api_key=None).masked_api_key is None
+    assert AIConfig(api_key="12345").masked_api_key == "********"
+    assert AIConfig(api_key="sk-1234567890abcdef").masked_api_key == "sk-1...cdef"
 
 
 def test_command_router_ai_fallback_and_conversation() -> None:

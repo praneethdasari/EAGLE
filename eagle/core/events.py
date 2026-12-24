@@ -76,6 +76,8 @@ class ToolExecutionRequestedEvent(Event):
     tool_name: str
     arguments: dict[str, Any] = field(default_factory=dict)
     requires_confirmation: bool = False
+    origin: str = "voice"  # "voice", "text", "system"
+    notify_only: bool = False  # True when caller (e.g. AIOrchestrator) executes the tool itself
 
 
 @dataclass(kw_only=True)
@@ -93,6 +95,7 @@ class SpeechOutputRequestedEvent(Event):
     """Fired when text should be spoken aloud by TTS."""
 
     text: str
+    origin: str = "voice"  # "voice", "text", "system"
 
 
 @dataclass(kw_only=True)

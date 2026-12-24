@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-**EAGLE** (Enhanced Autonomous General-purpose Local Executive) is designed as a modular, decoupled desktop voice assistant. It follows strict separation of concerns across audio input/output, AI reasoning, desktop automation, and user interface.
+**EAGLE** (Enhanced Autonomous General-purpose Local Executive) is an online-first, provider-independent AI desktop assistant with local voice processing and Windows automation, designed for future optional offline AI operation. It follows strict separation of concerns across audio input/output, AI reasoning, desktop automation, and user interface.
 
 ```mermaid
 graph TD
@@ -164,14 +164,17 @@ EAGLE/
 
 ### 3.6 `eagle.services`
 - **Audio Capture (`audio_capture.py`)**: Safely enumerates microphones via `sounddevice`, captures mono 16-bit PCM streams, calculates RMS amplitude for UI audio visualizers, and packages data into WAV containers.
-- **Speech-to-Text (`stt.py`)**: Abstract `BaseSTTEngine` with implementations for local `FasterWhisperSTT` and offline deterministic `MockSTTEngine`.
+- **Speech-to-Text (`stt.py`)**: Abstract `BaseSTTEngine` with implementations for local `FasterWhisperSTT` (CTranslate2) and offline `MockSTTEngine`. Features local model caching on E: drive, Silero VAD asset packaging (`collect_data_files('faster_whisper')`), and a resilient graceful fallback that catches missing/unreadable VAD ONNX asset errors and retries transcription with `vad_filter=False` to ensure uninterrupted speech recognition.
 - **Text-to-Speech (`tts.py`)**: Abstract `BaseTTSEngine` providing Windows SAPI5 voice output via `Pyttsx3TTSEngine` with immediate `stop()` speech interruption support and offline `MockTTSEngine`.
 - **Command Router (`command_router.py`)**: Normalizes input speech/text, extracts conversational fillers, classifies intents (`SYSTEM_CONTROL`, `APP_LAUNCH`, `WEB_SEARCH`, `WEB_OPEN`, `SYSTEM_INFO`, `FILE_OPERATION`, `CONVERSATION`), and dispatches events via the `EventBus`.
 
 ### 3.7 `eagle.services.ai_provider`
-- **AI Provider Abstraction (`BaseAIProvider`)**: Clean pluggable interface defining `generate_response(messages, tools)` and `is_available()`.
-- **Mock Provider (`MockAIProvider`)**: Deterministic, offline reasoning engine for unit testing, test suites, and CI environments without network access or API fees.
-- **OpenAI-Compatible Client (`OpenAICompatibleProvider`)**: Universal REST client supporting OpenAI, Groq, local Ollama, and OpenAI-compatible endpoints with configurable timeouts, retries, and comprehensive HTTP/network error mapping.
+- **AI Provider Abstraction (`BaseAIProvider`)**: Clean pluggable interface defining `generate_response(messages, tools)`, `is_available()`, and `check_health()`.
+- **Online-First Architecture**: Default configuration activates OpenAI (`gpt-4o-mini`) as the primary cloud reasoning provider, with full support for Groq (`llama-3.3-70b-versatile`) and future Gemini/Anthropic cloud endpoints.
+- **Provider Health & Connectivity Check (`check_health()`)**: Proactively tests endpoint reachability and credentials against official models endpoints (e.g. `GET /v1/models` with Bearer auth) without consuming completion tokens.
+- **Dynamic Reconfiguration (`reconfigure()`)**: Dynamically updates active providers and model configurations in memory when modified via GUI Settings without restarting the application.
+- **Zero Silent Fallback**: Strictly prohibits silently substituting Mock AI or another provider in production; if credentials or network are unavailable, clear diagnostic speech and UI feedback are returned.
+- **OpenAI-Compatible Client (`OpenAICompatibleProvider`)**: Universal REST client supporting OpenAI, Groq, local Ollama, and OpenAI-compatible endpoints with configurable timeouts, retries, and comprehensive HTTP/network error mapping (`AuthenticationError`, `NetworkTimeoutError`, `RateLimitExceededError`, `ModelUnavailableError`, `InvalidResponseError`).
 - **Conversation Context Management (`ConversationManager`)**: Sliding-window context manager enforcing configurable `max_conversation_turns` while permanently preserving the baseline system persona prompt.
 - **AI Orchestrator (`AIOrchestrator`)**:
   - Dynamically extracts tool schemas from `ToolRegistry` and presents them as standard function definitions.

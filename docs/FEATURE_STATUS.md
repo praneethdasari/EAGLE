@@ -17,7 +17,7 @@ This document maintains a truthful, verified status of all EAGLE capabilities. F
 | **Automation** | Sandboxed File Operations | **Completed** | Allowed directory containment, traversal & symlink defenses | `test_tools.py` (10 tests pass) |
 | **Automation** | System Telemetry | **Completed** | Safe CPU, RAM, battery, and platform inspection via psutil | `test_tools.py` (4 tests pass) |
 | **Voice** | Audio Capture & VAD | **Completed** | `sounddevice` stream capture, amplitude RMS, WAV packaging | `test_audio_capture.py` (4 tests pass) |
-| **Voice** | Speech-to-Text (STT) | **Completed** | Modular STT engine with FasterWhisperSTT and MockSTTEngine | `test_stt.py` (5 tests pass) |
+| **Voice** | Speech-to-Text (STT) | **Completed** | Modular STT engine with FasterWhisperSTT (CTranslate2), Silero VAD packaging, and graceful fallback | `test_stt.py` (8 tests pass) |
 | **Voice** | Text-to-Speech (TTS) | **Completed** | Modular TTS engine with Pyttsx3TTSEngine and MockTTSEngine | `test_tts.py` (4 tests pass) |
 | **Voice** | Voice Command Routing | **Completed** | Intent extraction, normalization, and event-driven dispatch | `test_command_router.py` (12 tests pass) |
 | **Voice** | Text Input Fallback | **Completed** | Silent / text command processing via CLI and EventBus | `test_command_router.py` (12 tests pass) |
@@ -45,3 +45,8 @@ This document maintains a truthful, verified status of all EAGLE capabilities. F
 | **Hardware** | Master Audio Volume Control | **Completed** | `VolumeControlTool` via `pycaw` (get, set, increase, decrease, mute, unmute) with natural language routing | test_tools.py, test_command_router.py |
 | **Hardware** | Display Brightness Control | **Completed** | `BrightnessControlTool` via `screen_brightness_control` (get, set, increase, decrease, max, min) with natural language routing | test_tools.py, test_command_router.py |
 | **Security** | Dynamic Documents Path Reconciliation | **Completed** | Automatically detects and updates moved Documents path (e.g. from C: to E:) against Windows Registry User Shell Folders | test_config.py |
+| **Intelligence** | Online-First Cloud AI Reasoning | **Completed** | Primary provider defaulted to OpenAI (`gpt-4o-mini`) and Groq, configurable models, no silent mock fallback | test_ai_provider.py (21 tests pass) |
+| **Intelligence** | Provider Health & Connection Diagnostics | **Completed** | `check_health()` validates endpoint connectivity and credentials against `/v1/models` without consuming generation tokens | test_ai_provider.py |
+| **Interface** | AI Settings & Live Connection Testing | **Completed** | Provider selector, model mapping, masked API key input with show/hide toggle, live Test Connection button | test_ui.py (13 tests pass) |
+| **Interface** | Dynamic Intelligence Status Panel | **Completed** | Real-time status display indicating Online, Missing API Key, or Unavailable states with color coding | test_ui.py (13 tests pass) |
+| **Security** | API Key Masking & Redaction | **Completed** | `masked_api_key` property and structured log sanitization prevents credential leakage in UI, logs, and exceptions | test_ai_provider.py, test_logging.py |
