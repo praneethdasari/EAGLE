@@ -242,7 +242,7 @@ class MemoryConfig(BaseModel):
     )
     db_path: str | None = Field(
         default=None,
-        description="Optional SQLite database path override (defaults to %APPDATA%/EAGLE/eagle_memory.db)",
+        description="Optional SQLite database path override (defaults to <user_data_dir>/eagle_memory.db on E:)",
     )
     max_sessions: int = Field(
         default=100,

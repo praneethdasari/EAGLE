@@ -84,6 +84,10 @@ class RateLimitExceededError(AIProviderError):
     """Raised when provider rate limits or quotas are hit."""
 
 
+class RequestTooLargeError(AIProviderError):
+    """Raised when a request exceeds the provider's token or payload size limit (HTTP 413)."""
+
+
 class NetworkTimeoutError(AIProviderError):
     """Raised when an AI provider request times out."""
 

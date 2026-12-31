@@ -33,6 +33,19 @@ class ToolResult:
         }
 
 
+def _compact_json_schema(node: Any) -> Any:
+    """Strip redundant Pydantic 'title' metadata from tool JSON schemas to save prompt tokens."""
+    if isinstance(node, dict):
+        return {
+            k: _compact_json_schema(v)
+            for k, v in node.items()
+            if k != "title"
+        }
+    if isinstance(node, list):
+        return [_compact_json_schema(item) for item in node]
+    return node
+
+
 class BaseTool(ABC):
     """Abstract base class for all allowlisted EAGLE desktop tools."""
 
@@ -66,12 +79,12 @@ class BaseTool(ABC):
         return self.run(validated)
 
     def to_tool_spec(self) -> dict[str, Any]:
-        """Generate OpenAI/Gemini-compatible tool specification schema."""
+        """Generate compact OpenAI/Groq-compatible tool specification schema."""
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters_schema.model_json_schema(),
+                "parameters": _compact_json_schema(self.parameters_schema.model_json_schema()),
             },
         }

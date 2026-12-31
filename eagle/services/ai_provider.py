@@ -30,6 +30,7 @@ from eagle.core.exceptions import (
     NetworkTimeoutError,
     OfflinePolicyViolationError,
     RateLimitExceededError,
+    RequestTooLargeError,
 )
 from eagle.core.logging import RedactingFilter, get_logger
 from eagle.services.memory import (
@@ -640,6 +641,12 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 f"Model '{self.model_name}' or endpoint was not found (HTTP 404) for provider '{self.config.provider}'.",
                 details={"status_code": 404, "model": self.model_name, "response": safe_body},
             )
+        if response.status_code == 413:
+            raise RequestTooLargeError(
+                f"Request exceeded token or payload size limit (HTTP 413) for provider '{self.config.provider}' "
+                f"(model '{self.model_name}').",
+                details={"status_code": 413, "model": self.model_name, "response": safe_body},
+            )
         if response.status_code == 429:
             raise RateLimitExceededError(
                 f"Rate limit or quota exceeded (HTTP 429) for provider '{self.config.provider}'.",
@@ -1128,6 +1135,92 @@ def get_ai_provider(config: EagleConfig | None = None) -> BaseAIProvider:
     )
 
 
+# Conservative message character budgets per provider to avoid TPM/context overflows
+_DEFAULT_CONTEXT_CHAR_BUDGETS: dict[str, int] = {
+    "groq": 14_000,  # Leaves headroom for compacted tool schemas + completion under 8k TPM
+}
+_FALLBACK_CONTEXT_CHAR_BUDGET = 48_000
+
+
+def _estimate_message_chars(msg: ChatMessage) -> int:
+    """Roughly estimate serialized character size of a ChatMessage."""
+    size = len(msg.content or "") + len(msg.role) + 16
+    if msg.tool_calls:
+        for tc in msg.tool_calls:
+            size += len(tc.tool_name) + len(json.dumps(tc.arguments)) + len(tc.id) + 32
+    if msg.name:
+        size += len(msg.name)
+    if msg.tool_call_id:
+        size += len(msg.tool_call_id)
+    return size
+
+
+def _apply_context_budget(messages: list[ChatMessage], max_chars: int) -> list[ChatMessage]:
+    """Trim oldest complete history turns so outbound requests fit within `max_chars`.
+
+    Always keeps leading system messages (base prompt + optional transient memory block)
+    and the active trailing turn (from the last user message onward). Never mutates
+    persisted SQLite history or the original ChatMessage list.
+    """
+    if max_chars <= 0 or not messages:
+        return messages
+
+    # Separate leading system messages from conversational history
+    prefix_end = 0
+    while prefix_end < len(messages) and messages[prefix_end].role == "system":
+        prefix_end += 1
+    prefix = messages[:prefix_end]
+    history = messages[prefix_end:]
+
+    total_chars = sum(_estimate_message_chars(m) for m in messages)
+    if total_chars <= max_chars or not history:
+        return messages
+
+    remaining_budget = max_chars - sum(_estimate_message_chars(m) for m in prefix)
+
+    # Identify start of the latest active turn (last user message) so we always keep it
+    last_user_idx = 0
+    for idx in range(len(history) - 1, -1, -1):
+        if history[idx].role == "user":
+            last_user_idx = idx
+            break
+
+    active_turn = history[last_user_idx:]
+    older = history[:last_user_idx]
+
+    used = sum(_estimate_message_chars(m) for m in active_turn)
+    kept_older: list[ChatMessage] = []
+
+    # Walk backwards keeping complete oldest-safe blocks until budget is exhausted
+    for msg in reversed(older):
+        cost = _estimate_message_chars(msg)
+        if used + cost > remaining_budget:
+            break
+        kept_older.append(msg)
+        used += cost
+
+    kept_older.reverse()
+
+    # Never start trimmed history with an orphaned tool result or dangling assistant tool call
+    while kept_older and kept_older[0].role == "tool":
+        kept_older.pop(0)
+    if kept_older and kept_older[0].role == "assistant" and kept_older[0].tool_calls:
+        declared = {tc.id for tc in kept_older[0].tool_calls}
+        present = {m.tool_call_id for m in kept_older if m.role == "tool" and m.tool_call_id}
+        if not declared.issubset(present):
+            kept_older.pop(0)
+
+    combined = kept_older + active_turn
+    dropped = len(history) - len(combined)
+    if dropped > 0:
+        logger.info(
+            "Applied outbound context budget (%d chars): trimmed %d older messages from request (SQLite history preserved).",
+            max_chars,
+            dropped,
+        )
+    return prefix + combined
+
+
 class AIOrchestrator:
     """High-level orchestrator connecting AI Provider, Conversation Context, Memory, and ToolRegistry."""
 
@@ -1305,33 +1398,38 @@ class AIOrchestrator:
         except Exception as exc:
             logger.warning("Failed to persist conversation message (role=%s): %s", role, exc)
 
+    def _context_char_budget(self) -> int:
+        provider_key = self.config.ai.provider.lower().strip()
+        return _DEFAULT_CONTEXT_CHAR_BUDGETS.get(provider_key, _FALLBACK_CONTEXT_CHAR_BUDGET)
+
     def _build_request_messages(self) -> list[ChatMessage]:
-        """Build request message list with transient untrusted memory context if permitted.
+        """Build request message list with transient untrusted memory context and budget pruning.
 
         Never mutates `self.config.ai.system_prompt` or `self.conversation.messages`.
         """
         messages = self.conversation.get_messages()
-        if not self._should_inject_memories() or self.memory_store is None:
-            return messages
-        try:
-            memories = self.memory_store.list_memories(
-                limit=self.config.memory.max_injected_memories
-            )
-            untrusted_block = format_memories_as_untrusted_context(
-                memories,
-                max_items=self.config.memory.max_injected_memories,
-            )
-        except Exception as exc:
-            logger.warning("Failed to load personal memories for request context: %s", exc)
-            return messages
+        assembled = messages
+        if self._should_inject_memories() and self.memory_store is not None:
+            try:
+                memories = self.memory_store.list_memories(
+                    limit=self.config.memory.max_injected_memories
+                )
+                untrusted_block = format_memories_as_untrusted_context(
+                    memories,
+                    max_items=self.config.memory.max_injected_memories,
+                )
+            except Exception as exc:
+                logger.warning("Failed to load personal memories for request context: %s", exc)
+                untrusted_block = None
 
-        if not untrusted_block:
-            return messages
+            if untrusted_block:
+                transient_msg = ChatMessage(role="system", content=untrusted_block)
+                if messages and messages[0].role == "system":
+                    assembled = [messages[0], transient_msg] + messages[1:]
+                else:
+                    assembled = [transient_msg] + messages
 
-        transient_msg = ChatMessage(role="system", content=untrusted_block)
-        if messages and messages[0].role == "system":
-            return [messages[0], transient_msg] + messages[1:]
-        return [transient_msg] + messages
+        return _apply_context_budget(assembled, self._context_char_budget())
 
     def start_new_session(self, title: str = "New conversation") -> str | None:
         """Start a fresh conversation session without deleting previous history or personal memories."""
@@ -1625,14 +1723,24 @@ class AIOrchestrator:
                 )
             return fallback_text
 
+        except RequestTooLargeError as size_err:
+            msg = (
+                f"This message or conversation is too large for {self.config.ai.provider}'s token limit "
+                f"({size_err.message}). Press Ctrl+L (or click the clear button) to start a new session, "
+                "or send a shorter message."
+            )
+            logger.warning(msg)
+            if self.event_bus:
+                self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
+                self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
+            return msg
+
         except OfflinePolicyViolationError as offline_err:
             msg = (
                 f"EAGLE Offline Mode Policy: {offline_err.message} "
                 "Disable Strict Offline Mode in Settings (⚙️) or select a local provider."
             )
             logger.warning(msg)
-            self.conversation.add_assistant_message(msg)
-            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1644,8 +1752,6 @@ class AIOrchestrator:
                 "Please configure a valid API key in Settings (⚙️) or environment variables."
             )
             logger.warning(msg)
-            self.conversation.add_assistant_message(msg)
-            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1657,8 +1763,6 @@ class AIOrchestrator:
                 "Supported direct commands (e.g. open notepad, list files, system info) remain available."
             )
             logger.warning(msg)
-            self.conversation.add_assistant_message(msg)
-            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1667,8 +1771,6 @@ class AIOrchestrator:
         except RateLimitExceededError:
             msg = "EAGLE AI rate limit reached. Please wait a moment before trying again."
             logger.warning(msg)
-            self.conversation.add_assistant_message(msg)
-            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1677,8 +1779,6 @@ class AIOrchestrator:
         except InvalidResponseError as inv_err:
             msg = f"EAGLE received an invalid response from the AI provider: {inv_err.message}"
             logger.error(msg)
-            self.conversation.add_assistant_message(msg)
-            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
@@ -1687,8 +1787,6 @@ class AIOrchestrator:
         except Exception as exc:
             msg = f"An unexpected error occurred during AI processing: {exc}"
             logger.error(msg, exc_info=True)
-            self.conversation.add_assistant_message(msg)
-            self._persist_message(role="assistant", content=msg, origin=origin)
             if self.event_bus:
                 self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
                 self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))

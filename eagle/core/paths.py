@@ -29,17 +29,34 @@ def get_executable_dir() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-def get_user_data_dir() -> Path:
-    """Return persistent user data directory outside the application/executable directory.
+def get_project_root() -> Path:
+    """Return the persistent EAGLE installation/project root directory.
 
-    On Windows: %APPDATA%/EAGLE
-    On other platforms: ~/.eagle
+    - In source mode: repository root containing 'eagle'.
+    - In frozen mode inside '<root>/dist/EAGLE/': returns '<root>' so user data
+      survives executable upgrades/replacements.
+    - In standalone frozen mode elsewhere: returns the executable directory.
     """
-    appdata = os.environ.get("APPDATA")
-    if appdata and sys.platform == "win32":
-        path = Path(appdata) / "EAGLE"
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        if exe_dir.parent.name.lower() == "dist":
+            return exe_dir.parent.parent
+        return exe_dir
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def get_user_data_dir() -> Path:
+    """Return persistent user data directory kept alongside EAGLE (on E: drive).
+
+    Precedence:
+    1. EAGLE_DATA_DIR environment variable (if defined and non-empty).
+    2. '<project_root>/data/user_data' (keeps config, memory DB, logs, and lockfile on E:).
+    """
+    env_dir = os.environ.get("EAGLE_DATA_DIR")
+    if env_dir and env_dir.strip():
+        path = Path(env_dir.strip()).expanduser().resolve()
     else:
-        path = Path.home() / ".eagle"
+        path = get_project_root() / "data" / "user_data"
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -48,16 +65,17 @@ def get_user_data_dir() -> Path:
 
 
 def get_user_cache_dir() -> Path:
-    """Return persistent user cache directory for offline models and temporary data.
+    """Return persistent user cache directory kept alongside EAGLE (on E: drive).
 
-    On Windows: %LOCALAPPDATA%/EAGLE
-    On other platforms: ~/.cache/eagle
+    Precedence:
+    1. EAGLE_CACHE_DIR environment variable (if defined and non-empty).
+    2. '<project_root>/data/cache'.
     """
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    if local_appdata and sys.platform == "win32":
-        path = Path(local_appdata) / "EAGLE"
+    env_dir = os.environ.get("EAGLE_CACHE_DIR")
+    if env_dir and env_dir.strip():
+        path = Path(env_dir.strip()).expanduser().resolve()
     else:
-        path = Path.home() / ".cache" / "eagle"
+        path = get_project_root() / "data" / "cache"
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -72,7 +90,7 @@ def get_default_config_path() -> Path:
     1. Explicit CLI argument (--config) handled by callers / CLI parser.
     2. EAGLE_CONFIG_PATH environment variable (if defined and non-empty).
     3. Portable mode: './config.json' in current working directory (if it exists).
-    4. Persistent user data directory: '%APPDATA%/EAGLE/config.json' (or ~/.eagle on non-Windows).
+    4. Persistent user data directory: '<project_root>/data/user_data/config.json' (on E:).
     """
     env_cfg = os.environ.get("EAGLE_CONFIG_PATH")
     if env_cfg and env_cfg.strip():

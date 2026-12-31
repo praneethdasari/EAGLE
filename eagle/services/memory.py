@@ -178,7 +178,7 @@ def resolve_memory_db_path(
     2. Sibling `eagle_memory.db` alongside an explicit `config_path`, `EAGLE_CONFIG_PATH`,
        or portable `./config.json`.
     3. Default persistent user data directory: `<user_data_dir>/eagle_memory.db`
-       (`%APPDATA%\\EAGLE\\eagle_memory.db` on Windows).
+       (`<project_root>/data/user_data/eagle_memory.db` on E:).
     """
     if memory_config and memory_config.db_path and memory_config.db_path.strip():
         return Path(memory_config.db_path.strip()).expanduser().resolve()
