@@ -1,10 +1,12 @@
 """Settings and preferences dialog for EAGLE configuration management."""
 
+import threading
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -172,6 +174,7 @@ class SettingsDialog(QDialog):
     """Modal configuration dialog allowing user customization across all EAGLE subsystems."""
 
     settings_saved = Signal(object)  # Emits updated EagleConfig
+    sig_health_check_done = Signal(bool, str)  # (healthy, status_message)
 
     def __init__(
         self,
@@ -186,6 +189,9 @@ class SettingsDialog(QDialog):
         self.config_path = config_path
         self.memory_store = memory_store
         self.ai_orchestrator = ai_orchestrator
+        self._health_thread: threading.Thread | None = None
+        self._is_closing = False
+        self.sig_health_check_done.connect(self._on_health_check_done)
 
         # Credential management tracking (per-provider state machine)
         self._cred_states: dict[str, CredentialState] = {}
@@ -604,10 +610,44 @@ class SettingsDialog(QDialog):
             self._key_delete_btn.setEnabled(False)
         # RULE 4: If user clicks Cancel: preserve existing credential, do not modify state
 
+    def _on_health_check_done(self, healthy: bool, msg: str) -> None:
+        """Update connection test feedback safely on the Qt main thread."""
+        if self._is_closing:
+            return
+        if healthy:
+            self._conn_status_label.setText(f"✅ {msg}")
+            self._conn_status_label.setStyleSheet("font-size: 11px; color: #98C379;")
+        else:
+            self._conn_status_label.setText(f"❌ {msg}")
+            self._conn_status_label.setStyleSheet("font-size: 11px; color: #E06C75;")
+        self._test_conn_btn.setEnabled(True)
+
+    def _stop_health_check_thread(self) -> None:
+        """Mark dialog as closing and briefly wait for any active health check thread."""
+        self._is_closing = True
+        thread = self._health_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+
+    def accept(self) -> None:
+        self._stop_health_check_thread()
+        super().accept()
+
+    def reject(self) -> None:
+        self._stop_health_check_thread()
+        super().reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._stop_health_check_thread()
+        super().closeEvent(event)
+
     def _test_ai_connection(self) -> None:
-        """Perform a live health check on the currently configured AI provider."""
+        """Perform a non-blocking live health check on the configured AI provider."""
         from eagle.core.config import AIConfig, EagleConfig
         from eagle.services.ai_provider import get_ai_provider
+
+        if self._health_thread is not None and self._health_thread.is_alive():
+            return
 
         provider_name = self._ai_provider.currentText().strip().lower()
         model_name = self._ai_model.text().strip() or "gpt-4o-mini"
@@ -622,6 +662,7 @@ class SettingsDialog(QDialog):
             elif state != CredentialState.DELETE_PENDING:
                 api_key = self._original_keys.get(provider_name) or get_credential(provider_name)
 
+        self._test_conn_btn.setEnabled(False)
         self._conn_status_label.setText("Testing connection...")
         self._conn_status_label.setStyleSheet("font-size: 11px; color: #E5C07B;")
 
@@ -635,18 +676,25 @@ class SettingsDialog(QDialog):
             )
         )
 
-        try:
-            prov = get_ai_provider(temp_cfg)
-            healthy, msg = prov.check_health()
-            if healthy:
-                self._conn_status_label.setText(f"✅ {msg}")
-                self._conn_status_label.setStyleSheet("font-size: 11px; color: #98C379;")
-            else:
-                self._conn_status_label.setText(f"❌ {msg}")
-                self._conn_status_label.setStyleSheet("font-size: 11px; color: #E06C75;")
-        except Exception as exc:
-            self._conn_status_label.setText(f"❌ Error: {exc}")
-            self._conn_status_label.setStyleSheet("font-size: 11px; color: #E06C75;")
+        def _worker() -> None:
+            try:
+                prov = get_ai_provider(temp_cfg)
+                healthy, msg = prov.check_health()
+            except Exception as exc:
+                healthy, msg = False, f"Error: {exc}"
+            if self._is_closing:
+                return
+            try:
+                self.sig_health_check_done.emit(bool(healthy), str(msg))
+            except RuntimeError:
+                pass
+
+        self._health_thread = threading.Thread(
+            target=_worker,
+            name="EAGLE-SettingsHealthCheck",
+            daemon=True,
+        )
+        self._health_thread.start()
 
     def _init_memory_tab(self) -> None:
         tab = QWidget()

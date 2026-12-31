@@ -336,7 +336,7 @@ def _validate_config_file(path: Path) -> tuple[EagleConfig | None, Exception | N
         return None, FileNotFoundError(f"Configuration file '{path}' does not exist.")
 
     try:
-        content = path.read_text(encoding="utf-8").strip()
+        content = path.read_text(encoding="utf-8-sig").strip()
         if not content:
             return None, InvalidConfigError(f"Configuration file '{path}' is empty (0 bytes).")
         raw_data = json.loads(content)
@@ -411,7 +411,7 @@ def load_config(
 
         # Reconcile persisted config if allowed directories changed (e.g. relocated Documents)
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig") as f:
                 raw_data = json.load(f)
             if (
                 raw_data.get("security", {}).get("allowed_directories")

@@ -399,12 +399,23 @@ def test_settings_dialog_ai_tab_features(qapp: Any, tmp_path: Path) -> None:
     dialog._key_toggle_btn.click()
     assert dialog._ai_key.echoMode() == QLineEdit.EchoMode.Password
 
-    # 2. Test connection button triggers health check feedback
+    # 2. Test connection button triggers asynchronous health check feedback
+    import time
+
     dialog._ai_provider.setCurrentText("openai")
     dialog._ai_key.setText("")  # Empty key
     dialog._test_conn_btn.click()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not dialog._test_conn_btn.isEnabled():
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+    assert dialog._test_conn_btn.isEnabled()
     assert "❌" in dialog._conn_status_label.text()
     assert "Missing API key" in dialog._conn_status_label.text()
+    dialog.reject()
+    dialog.deleteLater()
+    qapp.processEvents()
 
 
 def test_status_panel_ai_status_rendering(qapp: Any) -> None:

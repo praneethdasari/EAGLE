@@ -296,10 +296,11 @@ class VolumeControlTool(BaseTool):
                 current_scalar = float(volume_endpoint.GetMasterVolumeLevelScalar())
                 new_percent = max(0.0, (current_scalar * 100.0) - step)
                 volume_endpoint.SetMasterVolumeLevelScalar(new_percent / 100.0, None)
+                is_muted = bool(volume_endpoint.GetMute())
                 return ToolResult(
                     success=True,
                     output=f"Master volume decreased to {round(new_percent)}%.",
-                    metadata={"volume": round(new_percent), "muted": False},
+                    metadata={"volume": round(new_percent), "muted": is_muted},
                 )
 
             return ToolResult(
