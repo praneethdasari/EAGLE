@@ -212,27 +212,30 @@ def test_known_folder_navigation_routing() -> None:
 
 
 def test_known_folder_dispatch_popen(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify dispatching open_folder launches explorer.exe and announces vocal confirmation."""
+    """Verify dispatching open_folder routes through ToolExecutionRequestedEvent (never Popen directly)."""
     import subprocess
 
     bus = EventBus()
     spoken_events: list[SpeechOutputRequestedEvent] = []
+    tool_events: list[ToolExecutionRequestedEvent] = []
     bus.subscribe(SpeechOutputRequestedEvent, lambda e: spoken_events.append(e))
+    bus.subscribe(ToolExecutionRequestedEvent, lambda e: tool_events.append(e))
 
     router = CommandRouter(event_bus=bus)
-    popen_args: list[Any] = []
+    popen_calls: list[Any] = []
 
     def mock_popen(args: Any, **kwargs: Any) -> None:
-        popen_args.append(args)
+        popen_calls.append(args)
 
     monkeypatch.setattr(subprocess, "Popen", mock_popen)
 
     route = router.route("open downloads")
     router.dispatch(route)
 
-    assert len(popen_args) == 1
-    assert popen_args[0][0] == "explorer.exe"
-    assert popen_args[0][1] == str(get_downloads_dir())
+    assert popen_calls == []
+    assert len(tool_events) == 1
+    assert tool_events[0].tool_name == "open_folder"
+    assert tool_events[0].arguments == {"folder": "downloads"}
     assert len(spoken_events) == 1
     assert "Opening Downloads in File Explorer." in spoken_events[0].text
 

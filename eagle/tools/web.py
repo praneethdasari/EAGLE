@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from eagle.core.config import SecurityConfig
 from eagle.core.exceptions import SecurityViolationError
 from eagle.core.logging import get_logger
+from eagle.core.secrets import contains_secret
 from eagle.tools.base import BaseTool, ToolResult
 
 logger = get_logger("tools.web")
@@ -218,17 +219,29 @@ class OpenWebsiteTool(BaseTool):
         if not hostname or "." not in hostname:
             raise SecurityViolationError(f"Invalid domain hostname '{hostname}'.")
 
-        # 4. Domain allowlist check (if configured and non-empty)
+        # 4. Domain allowlist check (advisory by default; strictly enforced when configured)
+        hostname_lower = hostname.lower()
         allowed_domains = self.security_config.allowed_domains
-        if allowed_domains:
-            domain_match = any(
-                hostname == d.lower() or hostname.endswith(f".{d.lower()}") for d in allowed_domains
+        domain_match = bool(
+            allowed_domains
+            and any(
+                hostname_lower == d.strip().lower()
+                or hostname_lower.endswith(f".{d.strip().lower()}")
+                for d in allowed_domains
+                if d.strip()
             )
+        )
+        if self.security_config.enforce_domain_allowlist:
             if not domain_match:
-                logger.info(
-                    "Domain '%s' not explicitly in allowed_domains list, permitting standard navigation.",
-                    hostname,
+                raise SecurityViolationError(
+                    f"Domain '{hostname}' is not permitted by the configured domain allowlist.",
+                    details={"hostname": hostname, "allowed_domains": allowed_domains},
                 )
+        elif allowed_domains and not domain_match:
+            logger.info(
+                "Domain '%s' not in advisory allowed_domains list; permitting navigation (enforce_domain_allowlist=False).",
+                hostname,
+            )
 
         return target_url
 
@@ -284,14 +297,8 @@ class WebSearchArgs(BaseModel):
     )
 
 
-# Patterns matching API keys, tokens, passwords, or local file paths
-SENSITIVE_QUERY_PATTERNS = [
-    re.compile(
-        r"\b(?:sk-[a-zA-Z0-9_-]{20,}|gsk_[a-zA-Z0-9_-]{20,}|sk-ant-[a-zA-Z0-9_-]{20,}|"
-        r"ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z-_]{35}|bearer\s+[a-zA-Z0-9\-_]{20,})\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\bpassword\s*[:=]\s*\S+", re.IGNORECASE),
+# Local file-path patterns forbidden in web search queries
+LOCAL_PATH_QUERY_PATTERNS = [
     re.compile(r"^[a-zA-Z]:[\\/]", re.IGNORECASE),
     re.compile(r"^file:\/\/", re.IGNORECASE),
 ]
@@ -325,15 +332,14 @@ class WebSearchTool(BaseTool):
                 error="Search query cannot be empty.",
             )
 
-        # Safeguard: prevent transmitting local file paths or credentials to search engines
-        for pattern in SENSITIVE_QUERY_PATTERNS:
-            if pattern.search(query):
-                logger.warning("Blocked web search containing sensitive credentials or local path.")
-                return ToolResult(
-                    success=False,
-                    error="Search query blocked: contains potential credentials or local file paths.",
-                    metadata={"blocked": True},
-                )
+        # Safeguard: prevent transmitting credentials or local file paths to search engines
+        if contains_secret(query) or any(p.search(query) for p in LOCAL_PATH_QUERY_PATTERNS):
+            logger.warning("Blocked web search containing sensitive credentials or local path.")
+            return ToolResult(
+                success=False,
+                error="Search query blocked: contains potential credentials or local file paths.",
+                metadata={"blocked": True},
+            )
 
         if provider not in self.SEARCH_PROVIDERS:
             supported = ", ".join(sorted(self.SEARCH_PROVIDERS.keys()))

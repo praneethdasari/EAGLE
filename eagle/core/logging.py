@@ -1,82 +1,27 @@
 """Structured logging subsystem with automatic secret redaction for EAGLE."""
 
 import logging
-import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from eagle.core.paths import get_logs_dir
-
-# Regex patterns matching potential API keys, tokens, passwords, and secrets
-SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"sk-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # OpenAI & generic sk-
-    (re.compile(r"gsk_[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # Groq keys
-    (re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}", re.IGNORECASE), "[REDACTED]"),  # Anthropic keys
-    (re.compile(r"AIza[0-9A-Za-z-_]{35}"), "[REDACTED]"),  # Google API keys
-    (
-        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
-        "[REDACTED]",
-    ),  # GitHub tokens
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),  # Slack tokens
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),  # AWS access keys
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-        ),
-        "[REDACTED_PRIVATE_KEY]",
-    ),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
-    (
-        re.compile(r"(api[_-]?key\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
-        r"\1[REDACTED]\3",
-    ),
-    (
-        re.compile(r"(bearer\s+)([a-zA-Z0-9_\-\.]{20,})", re.IGNORECASE),
-        r"\1[REDACTED]",
-    ),
-    (
-        re.compile(r"(token\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
-        r"\1[REDACTED]\3",
-    ),
-    (
-        re.compile(
-            r"\b(password|passwd|pwd|passphrase|client_secret|access_key|private_key|secret)"
-            r"(\s*[:=]\s*['\"]?)([^\s'\",;]{4,})(['\"]?)",
-            re.IGNORECASE,
-        ),
-        r"\1\2[REDACTED]\4",
-    ),
-    (
-        re.compile(
-            r"\b((?:my\s+|the\s+)?(?:password|passwd|passphrase|api[\s_-]?key|access[\s_-]?token|secret)"
-            r"\s+is\s+['\"]?)([^\s'\",;.]{4,})(['\"]?)",
-            re.IGNORECASE,
-        ),
-        r"\1[REDACTED]\3",
-    ),
-]
-
-REDACTED_REPLACEMENT = "[REDACTED]"
-
-# Field names whose values must always be masked when logging structured dicts (e.g. tool args)
-SENSITIVE_FIELD_NAMES = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "password",
-        "passwd",
-        "pwd",
-        "passphrase",
-        "token",
-        "access_token",
-        "refresh_token",
-        "secret",
-        "client_secret",
-        "access_key",
-        "private_key",
-        "authorization",
-    }
+from eagle.core.secrets import (
+    REDACTED_REPLACEMENT,
+    SENSITIVE_FIELD_NAMES,
+    SENSITIVE_PATTERNS,
+    redact_secrets,
 )
+
+__all__ = [
+    "REDACTED_REPLACEMENT",
+    "SENSITIVE_FIELD_NAMES",
+    "SENSITIVE_PATTERNS",
+    "RedactingFilter",
+    "RedactingFormatter",
+    "get_logger",
+    "sanitize_for_log",
+    "setup_logging",
+]
 
 
 def sanitize_for_log(value: object) -> object:
@@ -116,10 +61,7 @@ class RedactingFilter(logging.Filter):
     @classmethod
     def redact(cls, text: str) -> str:
         """Replace all matched sensitive secrets with REDACTED_REPLACEMENT while keeping labels."""
-        sanitized = text
-        for pattern, replacement in SENSITIVE_PATTERNS:
-            sanitized = pattern.sub(replacement, sanitized)
-        return sanitized
+        return redact_secrets(text)
 
     @classmethod
     def _sanitize_value(cls, val: object) -> object:

@@ -29,8 +29,9 @@ from typing import Any
 
 from eagle.core.config import MemoryConfig
 from eagle.core.exceptions import MemoryDatabaseError, SecretStorageError
-from eagle.core.logging import RedactingFilter, get_logger
+from eagle.core.logging import get_logger
 from eagle.core.paths import get_user_data_dir
+from eagle.core.secrets import contains_secret, detect_secret_reason, redact_secrets
 
 logger = get_logger("services.memory")
 
@@ -42,73 +43,6 @@ VALID_ROLES = frozenset({"user", "assistant", "tool"})
 VALID_ORIGINS = frozenset({"text", "voice", "system"})
 VALID_MEMORY_CATEGORIES = frozenset({"preference", "fact", "instruction", "general"})
 VALID_MEMORY_SOURCES = frozenset({"user_tool", "user_ui"})
-
-# Strict secret detection rules (label, compiled regex) — matched values are NEVER logged.
-_EXTRA_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
-    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}")),
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    (
-        "credential_assignment",
-        re.compile(
-            r"\b(password|passwd|pwd|passphrase|client_secret|access_key|private_key|secret)"
-            r"(\s*[:=]\s*['\"]?)([^\s'\",;]{4,})(['\"]?)",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "spoken_credential",
-        re.compile(
-            r"\b(my\s+|the\s+)?(password|passwd|passphrase|api[\s_-]?key|access[\s_-]?token|secret)"
-            r"(\s+is\s+['\"]?)([^\s'\",;.]{4,})(['\"]?)",
-            re.IGNORECASE,
-        ),
-    ),
-]
-
-_LOGGING_SECRET_LABELS: list[tuple[str, re.Pattern[str]]] = [
-    ("openai_or_generic_sk_key", re.compile(r"sk-[a-zA-Z0-9_-]{20,}", re.IGNORECASE)),
-    ("groq_api_key", re.compile(r"gsk_[a-zA-Z0-9_-]{20,}", re.IGNORECASE)),
-    ("anthropic_api_key", re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}", re.IGNORECASE)),
-    ("google_api_key", re.compile(r"AIza[0-9A-Za-z-_]{35}")),
-    (
-        "api_key_assignment",
-        re.compile(r"(api[_-]?key\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
-    ),
-    ("bearer_token", re.compile(r"(bearer\s+)([a-zA-Z0-9_\-\.]{20,})", re.IGNORECASE)),
-    (
-        "token_assignment",
-        re.compile(r"(token\s*[:=]\s*['\"]?)([a-zA-Z0-9_\-]{16,})(['\"]?)", re.IGNORECASE),
-    ),
-]
-
-_REDACT_REPLACEMENT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[REDACTED]"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
-    (
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-        "[REDACTED_PRIVATE_KEY]",
-    ),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
-    (
-        re.compile(
-            r"\b(password|passwd|pwd|passphrase|client_secret|access_key|private_key|secret)"
-            r"(\s*[:=]\s*['\"]?)([^\s'\",;]{4,})(['\"]?)",
-            re.IGNORECASE,
-        ),
-        r"\1\2[REDACTED]\4",
-    ),
-    (
-        re.compile(
-            r"\b((?:my\s+|the\s+)?(?:password|passwd|passphrase|api[\s_-]?key|access[\s_-]?token|secret)"
-            r"\s+is\s+['\"]?)([^\s'\",;.]{4,})(['\"]?)",
-            re.IGNORECASE,
-        ),
-        r"\1[REDACTED]\3",
-    ),
-]
 
 _UNSET: Any = object()
 
@@ -123,32 +57,9 @@ def normalize_memory_key(key: str) -> str:
     return cleaned
 
 
-def detect_secret_reason(text: str) -> str | None:
-    """Return a non-sensitive rule label if text appears to contain a secret, else None."""
-    if not text:
-        return None
-    for label, pattern in _LOGGING_SECRET_LABELS:
-        if pattern.search(text):
-            return label
-    for label, pattern in _EXTRA_SECRET_PATTERNS:
-        if pattern.search(text):
-            return label
-    return None
-
-
-def contains_secret(text: str) -> bool:
-    """Return True if text matches any known secret/credential pattern."""
-    return detect_secret_reason(text) is not None
-
-
 def redact_for_storage(text: str) -> str:
     """Scrub API keys, tokens, passwords, and private keys before saving conversation history."""
-    if not text:
-        return text
-    sanitized = RedactingFilter.redact(text)
-    for pattern, replacement in _REDACT_REPLACEMENT_PATTERNS:
-        sanitized = pattern.sub(replacement, sanitized)
-    return sanitized
+    return redact_secrets(text)
 
 
 def _redact_json_value(value: Any) -> Any:

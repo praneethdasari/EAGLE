@@ -1,10 +1,8 @@
 """Reliable voice and text command recognition, intent parsing, and routing for EAGLE."""
 
 import re
-import subprocess
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import Path
 from typing import Any
 
 from eagle.core.config import EagleConfig, SecurityConfig
@@ -811,28 +809,27 @@ class CommandRouter:
         if route.intent == CommandIntent.FILE_OPERATION:
             action = route.action_name or "list_files"
             if action == "open_folder":
-                folder_path = route.parameters.get("folder_path", "")
-                folder_name = route.parameters.get("folder_name", "Folder")
-                if folder_path and Path(folder_path).exists():
-                    try:
-                        subprocess.Popen(["explorer.exe", str(folder_path)])
-                        self.event_bus.publish(
-                            SpeechOutputRequestedEvent(
-                                text=f"Opening {folder_name} in File Explorer.",
-                                origin=origin,
-                            )
-                        )
-                    except Exception as exc:
-                        logger.error("Failed to open folder %s: %s", folder_path, exc)
-                        msg = f"Could not open {folder_name}."
-                        self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
-                        self.event_bus.publish(
-                            SpeechOutputRequestedEvent(text=msg, origin=origin)
-                        )
-                else:
-                    msg = f"{folder_name} directory not found."
-                    self.event_bus.publish(AIResponseGeneratedEvent(text=msg))
-                    self.event_bus.publish(SpeechOutputRequestedEvent(text=msg, origin=origin))
+                folder_name = str(route.parameters.get("folder_name", "Folder"))
+                folder_path = str(route.parameters.get("folder_path", ""))
+                known_key = folder_name.strip().lower()
+                folder_arg = (
+                    known_key
+                    if known_key in ("downloads", "documents", "desktop")
+                    else folder_path
+                )
+                self.event_bus.publish(
+                    SpeechOutputRequestedEvent(
+                        text=f"Opening {folder_name} in File Explorer.",
+                        origin=origin,
+                    )
+                )
+                self.event_bus.publish(
+                    ToolExecutionRequestedEvent(
+                        tool_name="open_folder",
+                        arguments={"folder": folder_arg},
+                        origin=origin,
+                    )
+                )
                 return
 
             if action == "inspect_file":

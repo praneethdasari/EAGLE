@@ -164,7 +164,11 @@ class SecurityConfig(BaseModel):
             "python.org",
             "stackoverflow.com",
         ],
-        description="Allowed domains for direct web launching",
+        description="Allowed domains for direct web launching (enforced when enforce_domain_allowlist is True)",
+    )
+    enforce_domain_allowlist: bool = Field(
+        default=False,
+        description="Strictly block OpenWebsiteTool navigation to domains outside allowed_domains",
     )
     confirm_sensitive_actions: bool = Field(
         default=True,
