@@ -16,9 +16,8 @@ EAGLE is designed as a modular desktop voice assistant targeting Windows 11. To 
    - Spawns as a native Windows GUI application without an ugly trailing black console window.
 3. **Data and Configuration Isolation**:
    - Code assets and Qt resources are loaded via `eagle.core.paths.get_app_root()`, which gracefully detects whether the app is running in frozen PyInstaller mode (`sys._MEIPASS`) or raw source mode.
-   - User configuration is stored in `%APPDATA%\EAGLE\config.json`.
-   - Logs are directed to `%APPDATA%\EAGLE\logs\eagle.log`.
-   - Local AI models and temporary cache are stored in `%LOCALAPPDATA%\EAGLE\`.
+   - User configuration, persistent SQLite memory database, logs, and lockfile are stored alongside the project/installation root under `<project_root>/data/user_data/` (overrideable via `EAGLE_DATA_DIR`), keeping all persistent data on the project drive (`E:`).
+   - Cache data is stored under `<project_root>/data/cache/` (overrideable via `EAGLE_CACHE_DIR`).
    - Application updates and reinstalls never overwrite user configuration or personal assistant history.
 4. **Zero AI Model Bundling**:
    - AI models (e.g. Whisper base/small weights) are not baked into the installer package. This keeps the binary distribution compact (<80 MB) and allows models to download on demand or use system-installed engines (Windows SAPI5 for TTS, local Vosk/Whisper cache, or cloud AI providers).
@@ -56,27 +55,34 @@ The packaging rules are codified in [`eagle.spec`](../eagle.spec).
   - `pyttsx3`, `pyttsx3.drivers.sapi5`, `win32com`, `comtypes` (Windows SAPI5 TTS)
   - `pydantic`, `pydantic_core` (Data validation and configuration schemas)
   - `psutil` (System telemetry and hardware monitoring)
-  - `eagle.*` (All core submodules, tools, and services)
+  - `eagle.*` (All core submodules, tools, and services, including `eagle.core.secrets`, `eagle.services.memory`, and `eagle.tools.memory`)
+  - `sqlite3` (Persistent memory and conversation history database)
+  - `faster_whisper` data files bundled via `collect_data_files("faster_whisper")` (includes `silero_vad_v6.onnx`)
 - **Excludes**:
   - `pytest`, `pytest_mock`, `_pytest`, `mypy`, `ruff`, `tkinter` (Development utilities stripped from release distribution).
 
 ---
 
-## 4. Automated Build Command
+## 4. Automated Staged Build Command
 
-EAGLE includes an automated build orchestration script that enforces quality gates prior to packaging:
+EAGLE includes a safe staged build orchestration script that **refuses to modify production `dist/`**, preserves any cached `models/` directory inside the staging target, and enforces quality gates prior to packaging:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/build_windows.py
 ```
 
+By default, builds are written to `build/staged_dist/EAGLE/EAGLE.exe` with work files in `build/staged_work/`. Custom isolated locations can be supplied via `--dist-dir` and `--work-dir`. Use `--dry-run` to verify paths without writing files.
+
 ### Script Execution Pipeline:
-1. **Unit Test Verification**: Executes `pytest tests/unit` to ensure zero regression.
-2. **Code Quality Linting**: Runs `ruff check eagle tests scripts`.
-3. **Static Type Checking**: Runs `mypy eagle tests scripts`.
-4. **Artifact Cleanup**: Safely removes old `build/` and `dist/` folders.
-5. **PyInstaller Compilation**: Invokes `PyInstaller --clean --noconfirm eagle.spec`.
-6. **Integrity Checksums**: Verifies that `dist/EAGLE/EAGLE.exe` exists, calculates its SHA-256 hash, and writes `dist/SHA256SUMS.txt`.
+1. **Production Protection**: Rejects any `--dist-dir` that overlaps `dist/` (exit code `2`).
+2. **Unit Test Verification**: Executes `python -m pytest tests/unit -p no:cacheprovider`.
+3. **Code Quality Linting**: Runs `python -m ruff check --no-cache eagle tests`.
+4. **Static Type Checking**: Runs `python -m mypy --no-incremental eagle tests`.
+5. **Safe Staging Cleanup**: Removes old staging work files and stale staging entries while preserving `models/`.
+6. **PyInstaller Compilation**: Invokes `python -m PyInstaller --clean --noconfirm --workpath=<work_dir> --distpath=<dist_dir> eagle.spec`.
+7. **Integrity Checksums**: Verifies `EAGLE.exe` exists, calculates its SHA-256 hash, and writes `SHA256SUMS.txt` inside the staging directory only.
+
+Promoting a verified staged build to production `dist\EAGLE\` is a separate, explicitly authorized operation performed only after creating a timestamped backup of the entire existing `dist\EAGLE\` directory.
 
 ---
 
@@ -126,8 +132,8 @@ To test the built binary on the local machine:
    - Microphone indicator displays `IDLE` or `LISTENING`.
    - Voice visualizer responds to audio input.
    - Settings dialog opens without errors.
-   - User configuration is created in `%APPDATA%\EAGLE\config.json`.
-   - Log entries are written to `%APPDATA%\EAGLE\logs\eagle.log`.
+   - User configuration is created in `<project_root>\data\user_data\config.json` (or `--config` / `EAGLE_DATA_DIR`).
+   - Log entries are written to `<project_root>\data\user_data\logs\eagle.log`.
 
 ---
 

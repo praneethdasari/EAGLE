@@ -34,7 +34,9 @@ As an AI-powered desktop voice assistant with system automation capabilities, EA
 ### 2.4 Secrets Management & Redaction
 - API keys must be provided via environment variables or encrypted credential storage.
 - Never write API keys or sensitive tokens into configuration files tracked by Git.
-- The logging subsystem (`eagle.core.logging`) passes all messages through a regex-based redaction filter that replaces potential API keys and tokens with `[REDACTED]`.
+- The logging subsystem (`eagle.core.logging`) passes all messages through a regex-based redaction filter backed by the centralized `eagle.core.secrets` module, replacing potential API keys and tokens with `[REDACTED]`.
+- Memory persistence (`eagle.services.memory`) and web search (`eagle.tools.web`) reuse `eagle.core.secrets` to reject obvious secrets from personal memories and outbound search queries.
+- Stored personal memories are injected transiently as untrusted reference data (`<eagle_personal_memory_data>`) and never alter the base system prompt or tool permissions; cloud memory sharing is user-controllable via `memory.share_with_cloud`.
 
 ### 2.5 Audio Privacy
 - Microphone capture is processed locally.

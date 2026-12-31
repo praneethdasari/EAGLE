@@ -547,3 +547,17 @@ uff check eagle tests scripts (All clean)
   - `mypy eagle tests` (Success: no issues found in 55 source files)
   - Standalone PyInstaller build: `dist/EAGLE/EAGLE.exe` (SHA256: `2cfd78a89895321f63e81b4624a8cf241b6acc62951dfc88251a77bbb398c3fd`)
 - **Status**: Completed
+
+---
+
+## Task 014: Phases 1–4E Stabilization, Memory, Security & Packaging Alignment
+- **Date**: 2027-01-01
+- **Summary**:
+  - **Phase 1–2 (`0e7bb57`)**: Unified conversation pipeline, online-first AI providers (OpenAI, Groq, Ollama), Windows Credential Manager storage with round-trip verification, and AI tool calling (`open_folder`, browser selection).
+  - **Phase 3 (`1bd4084`)**: WAL SQLite `MemoryStore` with separate history/memory tables, explicit personal memory tools, transient untrusted injection, privacy settings UI, unified `Ctrl+L`/clear-button session management, read-only history viewer, and directory-path safety checks.
+  - **Phase 4A (`6a0afd4`)**: Safe staged build script (`build/staged_dist`, protecting production `dist/` and preserving `models/`), E:-drive data paths (`<project_root>/data/user_data`), compact tool schemas, non-retrying HTTP 413 handling, and outbound context-budget pruning.
+  - **Phase 4B (`35b822a`)**: Voice state-machine `ERROR -> SPEAKING` transition, follow-up timer restart, and exact startup greeting matching.
+  - **Phase 4C (`a5585be`)**: Centralized `eagle.core.secrets`, routed `open_folder` fallback through `ToolRegistry`, and added `SecurityConfig.enforce_domain_allowlist`.
+  - **Phase 4D (`000c685`)**: Asynchronous `SettingsDialog` Test Connection off the Qt UI thread, accurate `VolumeControlTool.decrease()` mute metadata, and UTF-8 BOM config read support (`utf-8-sig`).
+  - **Phase 4E (uncommitted pending review)**: Aligned `requirements.txt` and `pyproject.toml` with runtime dependencies, added `eagle.core.secrets` to `eagle.spec` `hiddenimports`, added user-facing truncation notice for `finish_reason == "length"`, updated documentation, and added `tests/unit/test_phase4e.py`.
+- **Status**: Pending Phase 4E review and staged build acceptance

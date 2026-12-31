@@ -35,6 +35,13 @@
 | **Config Hardening** | Atomic Writes, Backup Rotation & Recovery | **Completed** | 100% | 10 tests (182 total) |
 | **STT VAD Repair** | Silero VAD Asset Packaging & Fallback | **Completed** | 100% | 3 tests (185 total) |
 | **Online Transition** | Online-First Provider-Independent Architecture | **Completed** | 100% | 5 tests (190 total) |
+| **Phase 1–2 (`0e7bb57`)** | Unified Conversation, Credentials & Tool Calling | **Completed** | 100% | 254 tests |
+| **Phase 3 (`1bd4084`)** | Persistent SQLite Memory, Privacy UI & History Viewer | **Completed** | 100% | 331 tests |
+| **Phase 4A (`6a0afd4`)** | Safe Staged Builds, E:-Drive Paths & HTTP 413 Pruning | **Completed** | 100% | 346 tests |
+| **Phase 4B (`35b822a`)** | Voice State-Machine & Follow-Up Timer Fixes | **Completed** | 100% | 350 tests |
+| **Phase 4C (`a5585be`)** | Shared Secrets Module & Tool-Routing Security | **Completed** | 100% | 373 tests |
+| **Phase 4D (`000c685`)** | Async Health Check, Volume Mute & UTF-8 BOM Config | **Completed** | 100% | 380 tests |
+| **Phase 4E (in review)** | Deps/Spec Alignment, Truncation Notice & Staged Build | **In Review** | 100% | 385 tests |
 | **Milestone 9** | Advanced AI Brain & Multi-Provider | Planned | 0% | Milestone 9 specs |
 | **Milestone 10** | Advanced Windows Desktop Automation | Planned | 0% | Milestone 10 specs |
 | **Milestone 11** | Browser Intelligence (Playwright) | Planned | 0% | Milestone 11 specs |
@@ -44,8 +51,8 @@
 | **Milestone 15** | Autonomous Agent Execution Framework | Planned | 0% | Milestone 15 specs |
 | **Milestone 16** | Production Hardening & Release Verification | Planned | 0% | Milestone 16 specs |
 
-**Total Automated Test Count**: **190 passed** (100% pass rate across 18 modules)  
-**Static Analysis**: Ruff clean (0 errors), Ruff format (clean), Mypy clean (0 errors across 55 source files in eagle and tests).
+**Total Automated Test Count**: Updated through **Phase 4E** (`380` passing as of `000c685`; Phase 4E adds `5` tests in `tests/unit/test_phase4e.py`).  
+**Static Analysis**: Ruff clean (0 errors), Mypy clean via `python -m mypy --no-incremental eagle tests`.
 
 ---
 
@@ -134,3 +141,18 @@ All 8 approved repair tasks completed and verified:
 - **Future Offline Compatibility**: Preserved `OllamaProvider` for future optional offline AI support. Ollama is not required to run EAGLE.
 - **Verification Baseline**: 190/190 automated tests passing (100%), 0 Ruff errors, 0 Mypy errors across 55 source files, verified standalone PyInstaller executable `dist/EAGLE/EAGLE.exe` (SHA-256: `2cfd78a89895321f63e81b4624a8cf241b6acc62951dfc88251a77bbb398c3fd`).
 - Physical filesystem: `E:\Desktop\anti gravity projects\EAGLE` is active. `C:\Desktop` preserved with zero modifications per user instruction.
+
+---
+
+## 8. Phases 1–4E Stabilization Summary (Current Checkpoint)
+
+- **Git Checkpoints (local `main`, unpushed)**:
+  - `0e7bb57`: Phase 1–2 unified conversation pipeline, provider reliability, Windows Credential Manager, and tool calling (`open_folder`, browser selection).
+  - `1bd4084`: Phase 3 persistent WAL SQLite `MemoryStore`, explicit memory tools, privacy settings UI, read-only history viewer, unified `Ctrl+L` / clear-button new-session flow, and directory-path safety checks.
+  - `6a0afd4`: Phase 4A safe staged builds (`build/staged_dist`, hard-blocking production `dist/`), E:-drive user data paths (`<project_root>/data/user_data`), compact tool schemas, non-retrying HTTP 413 handling, and outbound context-budget pruning.
+  - `35b822a`: Phase 4B voice state-machine `ERROR -> SPEAKING` transition, follow-up timer restart, and exact startup greeting matching.
+  - `a5585be`: Phase 4C centralized `eagle.core.secrets`, authorized `open_folder` routing through `ToolRegistry`, and `SecurityConfig.enforce_domain_allowlist`.
+  - `000c685`: Phase 4D asynchronous `SettingsDialog` Test Connection off the Qt UI thread, accurate `VolumeControlTool.decrease()` mute metadata, and UTF-8 BOM config read support (`utf-8-sig`).
+- **Active Data Location**: `E:\Desktop\anti gravity projects\EAGLE\data\user_data\` (`config.json`, `eagle_memory.db`, `logs\eagle.log`); overrideable via `EAGLE_DATA_DIR` / `EAGLE_CACHE_DIR`.
+- **Phase 4E (pending review)**: Aligned `requirements.txt` and `pyproject.toml` with runtime dependencies, added `eagle.core.secrets` to `eagle.spec`, added user-facing truncation notice for `finish_reason == "length"`, updated documentation, and verified a staged build under `build/staged_dist/`.
+- **Production Executable**: `dist\EAGLE\EAGLE.exe` remains untouched pending explicit promotion approval.

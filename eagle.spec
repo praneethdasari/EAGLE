@@ -72,6 +72,7 @@ hiddenimports = [
     "eagle.core.exceptions",
     "eagle.core.logging",
     "eagle.core.paths",
+    "eagle.core.secrets",
     "eagle.services",
     "eagle.services.audio_capture",
     "eagle.services.stt",

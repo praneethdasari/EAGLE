@@ -1556,22 +1556,41 @@ class AIOrchestrator:
                 # Case 1: Final conversational response (no tool calls)
                 if not response.tool_calls:
                     final_text = (response.content or "").strip()
+                    is_truncated = response.finish_reason == "length"
                     if not final_text:
-                        final_text = (
-                            "I processed your request, but received an empty response from the AI provider."
-                        )
+                        if is_truncated:
+                            final_text = (
+                                "I reached the maximum output length before producing a complete response."
+                            )
+                        else:
+                            final_text = (
+                                "I processed your request, but received an empty response from the AI provider."
+                            )
                     self.conversation.add_assistant_message(final_text)
                     self._persist_message(role="assistant", content=final_text, origin=origin)
 
+                    display_text = final_text
+                    if is_truncated:
+                        logger.warning(
+                            "AI response truncated (finish_reason='length', provider=%s, model=%s).",
+                            self.config.ai.provider,
+                            self.config.ai.model_name,
+                        )
+                        display_text = (
+                            f"{final_text}\n\n"
+                            "[Note: This response was truncated because it reached the model's "
+                            "maximum output length. Ask me to continue or increase ai.max_tokens in Settings.]"
+                        )
+
                     if self.event_bus:
                         self.event_bus.publish(
-                            AIResponseGeneratedEvent(text=final_text, tool_calls=[])
+                            AIResponseGeneratedEvent(text=display_text, tool_calls=[])
                         )
                         self.event_bus.publish(
                             SpeechOutputRequestedEvent(text=final_text, origin=origin)
                         )
 
-                    return final_text
+                    return display_text
 
                 # Case 2: AI returned one or more structured tool calls
                 logger.info(
