@@ -140,9 +140,27 @@ VALID_TRANSITIONS: dict[AssistantState, set[AssistantState]] = {
         AssistantState.IDLE,
         AssistantState.SLEEPING,
         AssistantState.LISTENING_FOR_WAKE_WORD,
+        AssistantState.SPEAKING,
         AssistantState.STOPPING,
     },
 }
+
+
+def _is_startup_greeting_text(text: str, user_title: str = "boss") -> bool:
+    """Return True only for exact time-based startup greetings (not ordinary AI replies)."""
+    normalized = " ".join(text.lower().strip().split())
+    title = (user_title or "boss").strip().lower()
+    exact_greetings = {
+        f"good morning, {title}!",
+        f"good afternoon, {title}!",
+        f"good evening, {title}!",
+        f"good night, {title}!",
+        f"good morning, {title}",
+        f"good afternoon, {title}",
+        f"good evening, {title}",
+        f"good night, {title}",
+    }
+    return normalized in exact_greetings
 
 
 class ContinuousListener:
@@ -627,6 +645,19 @@ class ContinuousListener:
 
         def on_speech_finished(event: SpeechOutputFinishedEvent) -> None:
             with self._state_lock:
+                t_lower = event.text.lower().strip()
+
+                # If the follow-up prompt finished speaking while awaiting follow-up,
+                # restart the timer so the user gets the full window after playback ends
+                if "is there anything i can help you with" in t_lower:
+                    if self._state == AssistantState.AWAITING_FOLLOWUP:
+                        self._cancel_followup_timer()
+                        timeout = getattr(self.config.voice, "followup_timeout_seconds", 5.0) or 5.0
+                        self._followup_timer = threading.Timer(timeout, self._on_followup_timeout)
+                        self._followup_timer.daemon = True
+                        self._followup_timer.start()
+                    return
+
                 # If listener is not actively in SPEAKING state, do not trigger follow-up window
                 if self._state != AssistantState.SPEAKING:
                     return
@@ -643,24 +674,12 @@ class ContinuousListener:
                     self.event_bus.publish(AudioCaptureStartedEvent(mode="command"))
                     return
 
-                # If the follow-up prompt finished speaking, restart the 5s timer
-                # so the user receives the full 5 seconds from the moment speech ends
-                if "is there anything i can help you with" in event.text.lower():
-                    if self._state == AssistantState.AWAITING_FOLLOWUP:
-                        self._cancel_followup_timer()
-                        timeout = getattr(self.config.voice, "followup_timeout_seconds", 5.0) or 5.0
-                        self._followup_timer = threading.Timer(timeout, self._on_followup_timeout)
-                        self._followup_timer.daemon = True
-                        self._followup_timer.start()
-                    return
-
-                # Check if this was a greeting
-                t_lower = event.text.lower().strip()
-                is_greeting = any(
-                    t_lower.startswith(p)
-                    for p in ("good morning", "good afternoon", "good evening", "good night")
-                )
-                if is_greeting:
+                # Match exact startup greeting format only (do not skip follow-up for normal
+                # AI responses that happen to start with "Good morning..." etc.)
+                if _is_startup_greeting_text(
+                    event.text,
+                    user_title=getattr(self.config.voice, "user_title", "boss"),
+                ):
                     self._resume_appropriate_state()
                     return
 

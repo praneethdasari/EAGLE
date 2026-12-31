@@ -350,3 +350,112 @@ def test_continuous_listener_followup_window_speech_resumes_capture() -> None:
     assert listener.state == AssistantState.CAPTURING_COMMAND
 
     listener.stop()
+
+
+def test_error_to_speaking_transition_allows_spoken_apology() -> None:
+    """Verify ERROR -> SPEAKING is legal so spoken error apologies do not raise."""
+    from eagle.core.events import SpeechOutputRequestedEvent
+
+    config = EagleConfig(voice=VoiceConfig(wake_word_enabled=True, wake_word_engine="mock"))
+    event_bus = EventBus()
+    listener = ContinuousListener(
+        config=config, event_bus=event_bus, wake_word_engine=MockWakeWordEngine()
+    )
+    listener.start()
+    listener.transition_to(AssistantState.ERROR, reason="simulated processing failure")
+    assert listener.state == AssistantState.ERROR
+
+    event_bus.publish(
+        SpeechOutputRequestedEvent(
+            text="Sorry boss, I ran into a processing error.", origin="voice"
+        )
+    )
+    assert listener.state == AssistantState.SPEAKING
+
+    event_bus.publish(
+        SpeechOutputFinishedEvent(text="Sorry boss, I ran into a processing error.")
+    )
+    assert listener.state == AssistantState.AWAITING_FOLLOWUP
+    listener.stop()
+
+
+def test_followup_prompt_finished_restarts_timer_from_speech_end() -> None:
+    """Verify finishing the follow-up prompt cancels the old timer and starts a fresh one."""
+    config = EagleConfig(
+        voice=VoiceConfig(
+            wake_word_enabled=True, wake_word_engine="mock", followup_timeout_seconds=10.0
+        )
+    )
+    event_bus = EventBus()
+    listener = ContinuousListener(
+        config=config, event_bus=event_bus, wake_word_engine=MockWakeWordEngine()
+    )
+    listener.start()
+    listener.transition_to(AssistantState.SPEAKING)
+    event_bus.publish(SpeechOutputFinishedEvent(text="Done."))
+    assert listener.state == AssistantState.AWAITING_FOLLOWUP
+
+    old_timer = listener._followup_timer
+    assert old_timer is not None
+
+    event_bus.publish(
+        SpeechOutputFinishedEvent(text="Boss! Is there anything I can help you with?")
+    )
+    new_timer = listener._followup_timer
+    assert listener.state == AssistantState.AWAITING_FOLLOWUP
+    assert new_timer is not None
+    assert new_timer is not old_timer
+    assert old_timer.finished.is_set()
+    assert new_timer.is_alive()
+    listener.stop()
+
+
+def test_greeting_prefix_in_normal_ai_response_still_opens_followup() -> None:
+    """Verify AI replies beginning with 'Good morning' etc. do not skip the follow-up window."""
+    for reply in (
+        "Good morning! Today the weather is 28°C and sunny.",
+        "Good evening, here is the summary you asked for.",
+        "Good afternoon boss, your downloads folder is now open.",
+    ):
+        config = EagleConfig(
+            voice=VoiceConfig(
+                wake_word_enabled=True, wake_word_engine="mock", followup_timeout_seconds=10.0
+            )
+        )
+        event_bus = EventBus()
+        listener = ContinuousListener(
+            config=config, event_bus=event_bus, wake_word_engine=MockWakeWordEngine()
+        )
+        listener.start()
+        listener.transition_to(AssistantState.SPEAKING)
+        event_bus.publish(SpeechOutputFinishedEvent(text=reply))
+        assert listener.state == AssistantState.AWAITING_FOLLOWUP, f"Failed for: {reply}"
+        listener.stop()
+
+
+def test_exact_startup_greeting_skips_followup_and_returns_to_sleep() -> None:
+    """Verify actual time-based startup greetings return directly to SLEEPING mode."""
+    for greeting, title in (
+        ("Good morning, boss!", "boss"),
+        ("Good afternoon, boss!", "boss"),
+        ("Good evening, boss!", "boss"),
+        ("Good night, boss!", "boss"),
+        ("Good morning, captain!", "captain"),
+    ):
+        config = EagleConfig(
+            voice=VoiceConfig(
+                wake_word_enabled=True,
+                wake_word_engine="mock",
+                user_title=title,
+                continuous_listening=True,
+            )
+        )
+        event_bus = EventBus()
+        listener = ContinuousListener(
+            config=config, event_bus=event_bus, wake_word_engine=MockWakeWordEngine()
+        )
+        listener.start()
+        listener.transition_to(AssistantState.SPEAKING)
+        event_bus.publish(SpeechOutputFinishedEvent(text=greeting))
+        assert listener.state == AssistantState.SLEEPING, f"Failed for: {greeting}"
+        listener.stop()
